@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import accounts, clips, config, exam, grading, llm, speech, storage, voice
+from . import accounts, clips, config, exam, grading, listening, llm, speech, storage, voice
 
 log = logging.getLogger(__name__)
 _background: set[asyncio.Task] = set()
@@ -253,7 +253,7 @@ def parent_withdraw(body: ParentLink, request: Request):
 
 @app.get("/api/config")
 def get_config():
-    return {"pronunciation": config.azure_configured(), "idle_clip": clips.idle_url()}
+    return {"pronunciation": config.azure_configured() or listening.available(), "idle_clip": clips.idle_url()}
 
 
 @app.get("/api/sessions")

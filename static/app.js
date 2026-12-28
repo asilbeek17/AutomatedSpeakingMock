@@ -42,7 +42,8 @@ async function api(path, options) {
 /* Devices */
 
 async function openDevices() {
-  const audio = { echoCancellation: true, noiseSuppression: false, autoGainControl: true };
+  // The examiner and the candidate take turns, so there is no echo to remove, and removing it can cut into the speech.
+  const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: true };
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio, video: { width: 1280, height: 720 } });
   } catch (error) {
@@ -444,7 +445,10 @@ function renderReport(id, r, mine) {
     `You spoke ${f.words} words, about ${f.words_per_minute} words per minute.`,
     `You paused for one second or longer ${f.long_pauses} times. The longest pause was ${f.longest_pause_seconds} seconds.`,
   ];
-  if (r.pronunciation?.weak_words.length) {
+  if (r.pronunciation?.weak_sounds?.length) {
+    speech.push(`Sounds to practise: ${r.pronunciation.weak_sounds.map((s) => `${s.sound}, in words like ${s.words.join(", ")}`).join("; ")}.`);
+  }
+  if (r.pronunciation?.weak_words?.length) {
     speech.push(`Words to practise saying: ${r.pronunciation.weak_words.slice(0, 12).map((w) => w.word).join(", ")}.`);
   }
   const answers = r.transcript.map((a) => {

@@ -230,6 +230,12 @@ claim to have heard anything. The scale is not the band scale, and there is no f
 individual sounds; prosody reflects stress, intonation and rhythm. A regional or foreign accent is not itself a fault: \
 what matters is intelligibility and control. A few weak words can be recognition errors, so look for repeated sounds."""
 
+LOCAL_PRONUNCIATION_NOTE = """Pronunciation was measured from the audio by software. `accuracy` is 0-100 for the clarity \
+of single sounds, and `weak_sounds` lists sounds that were unclear many times, with words where that happened. The band has \
+already been decided: give exactly the `band` in the measurements, and explain it with the weak sounds. You cannot hear the \
+recording. Stress, rhythm and intonation were not measured, so do not comment on them. A regional or foreign accent is not \
+itself a fault. Do not say that one particular word was wrong: say which sound to practise, and use the words as examples."""
+
 NO_PRONUNCIATION_NOTE = "No pronunciation evidence is available. Do not comment on pronunciation anywhere."
 
 
@@ -246,7 +252,8 @@ async def grade(answers: list[dict], fluency: dict, pronunciation: dict | None, 
     )
     if pronunciation:
         prompt += (f"<pronunciation_measurements>\n{json.dumps(pronunciation, ensure_ascii=False)}\n"
-                   f"</pronunciation_measurements>\n\n{PRONUNCIATION_NOTE}")
+                   f"</pronunciation_measurements>\n\n"
+                   f"{LOCAL_PRONUNCIATION_NOTE if pronunciation.get('source') == 'local' else PRONUNCIATION_NOTE}")
     else:
         prompt += NO_PRONUNCIATION_NOTE
     if language != "en":

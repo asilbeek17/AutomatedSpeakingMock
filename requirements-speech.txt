@@ -1,0 +1,6 @@
+# Optional: free transcription and pronunciation scoring on this computer. See "Free speech analysis" in README.md.
+faster-whisper>=1.2
+onnxruntime>=1.23
+phonemizer>=3.3
+espeakng-loader>=0.2.4
+numpy>=2

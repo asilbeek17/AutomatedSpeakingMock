@@ -21,6 +21,25 @@ To run without paying for Claude, install [Ollama](https://ollama.com), download
 still goes to Azure if its key is set. Tests are graded one at a time. Check the model's bands (see below) before
 students rely on them.
 
+### Free speech analysis
+
+Without Azure, the app can write down the answers and score pronunciation on this computer. No audio leaves it for grading.
+
+```bash
+.venv/bin/pip install -r requirements-speech.txt
+```
+
+- Into `media/whisper/`, put `model.bin`, `config.json`, `tokenizer.json` and `vocabulary.txt` from
+  [faster-whisper-small.en](https://huggingface.co/Systran/faster-whisper-small.en) (MIT).
+- Into `media/phonemes/`, put `onnx/model_int8.onnx` and `vocab.json` from
+  [wav2vec2-lv-60-espeak-cv-ft](https://huggingface.co/onnx-community/wav2vec2-lv-60-espeak-cv-ft-ONNX) (Apache 2.0).
+
+It measures how clearly sounds are said, not stress or intonation. Its scores agree well with experts' scores for a whole
+speaker, but not for a single word, so the report names sounds to practise. The table that turns the score into a band
+(`BANDS` in `app/listening.py`) is our estimate and needs examiners' pronunciation bands to check it. A recording that cuts
+in and out gets no pronunciation band. eSpeak NG, which supplies the expected sounds, is GPL-3.0: this matters if you give
+the software to others, so ask a lawyer before you do.
+
 ## How it works
 
 | File | Job |
@@ -29,6 +48,7 @@ students rely on them.
 | `app/questions.py` | Original question bank |
 | `app/llm.py`, `app/rubric.py` | Follow-up questions, grading and spoken feedback with Claude or a local model |
 | `app/speech.py` | Pauses, and transcript and pronunciation from Azure Speech |
+| `app/listening.py` | Free transcript and pronunciation on this computer |
 | `app/grading.py` | Builds the report |
 | `app/accounts.py` | Users, logins, schools and test allowances |
 | `static/parent.html` | Page where a parent gives or withdraws permission |

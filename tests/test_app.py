@@ -12,7 +12,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import accounts, clips, config, exam, grading, llm, server, speech, storage, voice
+from app import accounts, clips, config, exam, grading, listening, llm, server, speech, storage, voice
 
 
 def make_wav(*segments, rate=16000):
@@ -49,6 +49,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "LOCAL_MODEL", "")
     monkeypatch.setattr(config, "MEDIA_DIR", tmp_path / "media")
     monkeypatch.setattr(voice, "available", lambda: False)
+    monkeypatch.setattr(listening, "available", lambda: False)
     monkeypatch.setattr(server, "_attempts", {})
 
     async def question(part, theme, history, scripted):
@@ -530,3 +531,54 @@ def test_the_examiner_reacts_in_the_same_voice(client, monkeypatch):
 def test_voice_sentences():
     assert voice.sentences("I see. Why? ") == ["I see.", "Why?"]
     assert voice.sentences("Okay. Who taught you?") == ["Okay, Who taught you?"]
+
+
+def spoken(word, sounds, score=-0.5):
+    return {"word": word, "score": score, "sounds": [(s, score) for s in sounds]}
+
+
+def test_local_pronunciation_summary():
+    clear = [spoken("sit", ["s", "ɪ", "t"])] * 40
+    assert listening.summary([{"text": "", "words": clear[:29]}]) is None  # too little speech
+    good = listening.summary([{"text": "", "words": clear}])
+    assert good["weak_sounds"] == []
+    poor = listening.summary([{"text": "", "words": clear + [spoken("think", ["θ"], -6.0)] * 6}])
+    assert [(s["sound"], s["times"], s["words"]) for s in poor["weak_sounds"]] == [("th (as in think)", 6, ["think"])]
+    assert poor["accuracy"] < good["accuracy"]
+    once = listening.summary([{"text": "", "words": clear + [spoken("think", ["θ"], -6.0)]}])
+    assert once["weak_sounds"] == []  # one unclear word proves nothing
+
+
+def test_sounds_are_aligned_in_order():
+    np = pytest.importorskip("numpy")
+    probabilities = np.full((9, 3), 0.01)
+    for frame, sound in enumerate([0, 1, 1, 0, 2, 0, 1, 1, 0]):
+        probabilities[frame, sound] = 0.98
+    probabilities[4] = [0.5, 0.45, 0.05]  # the second sound is unclear
+    first, second, third = listening.align(np.log(probabilities), [1, 2, 1])
+    assert first == pytest.approx(math.log(0.98)) and third == pytest.approx(math.log(0.98))
+    assert second == pytest.approx(math.log(0.05))
+    assert listening.align(np.log(probabilities), [1, 2] * 5) is None
+
+
+def test_free_speech_analysis_sets_the_band(client, monkeypatch):
+    words = [spoken("sit", ["s", "ɪ", "t"])] * 30
+    monkeypatch.setattr(listening, "available", lambda: True)
+    monkeypatch.setattr(listening, "analyse", lambda samples: {"text": SPEECH + " " + SPEECH, "words": words})
+    report = take_exam(client)[2]["report"]
+    band = {c["key"]: c["band"] for c in report["criteria"]}["pronunciation"]
+    assert band == report["pronunciation"]["band"] == 7  # the language model's 6 is replaced
+    assert report["overall"] is not None and "estimate" in report["note"]
+    assert report["transcript"][0]["answer"].startswith(SPEECH)
+
+
+def test_a_broken_up_recording_gets_no_pronunciation_band(client, monkeypatch):
+    pytest.importorskip("numpy")
+    steady = speech.read_wav(make_wav((3, 5000)))
+    broken = speech.read_wav(make_wav(*[(0.2, 5000), (0.1, 0)] * 10))
+    assert listening.dropouts([steady]) < 0.01 < listening.MAX_DROPOUTS < listening.dropouts([broken])
+    monkeypatch.setattr(listening, "available", lambda: True)
+    monkeypatch.setattr(listening, "analyse", lambda samples: {"text": SPEECH + " " + SPEECH, "words": []})
+    monkeypatch.setattr(listening, "dropouts", lambda recordings: 0.3)
+    report = take_exam(client)[2]["report"]
+    assert report["overall"] is None and "cuts in and out" in report["note"]

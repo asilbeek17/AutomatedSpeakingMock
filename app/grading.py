@@ -5,7 +5,7 @@ import logging
 import math
 import re
 
-from . import config, llm, speech, storage
+from . import config, listening, llm, speech, storage
 
 log = logging.getLogger(__name__)
 
@@ -51,12 +51,38 @@ async def _azure(func, path):
         return await asyncio.to_thread(func, path)
 
 
+async def _listen(sid: str, answers: list[dict]) -> tuple[dict | None, str | None]:
+    """Use the free speech analysis on this computer."""
+    analyses, recordings = [], []
+    try:
+        for a in answers:
+            if a["metrics"]["speaking_span"] > 0:
+                samples = speech.read_wav(storage.audio_path(sid, a["seq"]).read_bytes())
+                recordings.append(samples)
+                analyses.append(await asyncio.to_thread(listening.analyse, samples))
+                a["text"] = analyses[-1]["text"] or a["transcript"]
+        broken_up = bool(recordings) and await asyncio.to_thread(listening.dropouts, recordings) > listening.MAX_DROPOUTS
+    except Exception:
+        log.exception("Local speech analysis failed for session %s", sid)
+        return None, "Pronunciation was not graded because speech analysis failed."
+    if broken_up:
+        return None, ("Pronunciation was not graded because the recording cuts in and out. Next time, use a headset or sit "
+                      "closer to the microphone, and turn off noise removal such as Voice Isolation.")
+    summary = listening.summary(analyses)
+    if not summary:
+        return None, "Pronunciation was not graded because there was not enough clear speech."
+    return summary, ("The pronunciation band is an estimate made by software. It listens to single sounds, but not to stress "
+                     "or intonation.")
+
+
 async def _add_speech_evidence(sid: str, answers: list[dict]) -> tuple[dict | None, str | None]:
     """Set `text` and `metrics` on each answer. Returns the pronunciation summary and a note if it is missing."""
     for a in answers:
         samples = speech.read_wav(storage.audio_path(sid, a["seq"]).read_bytes())
         a["metrics"] = await asyncio.to_thread(speech.pause_metrics, samples)
         a["text"] = a["transcript"]
+    if not config.azure_configured() and listening.available():
+        return await _listen(sid, answers)
     if not config.azure_configured():
         return None, "Pronunciation was not graded because speech analysis is not set up on this server."
     voiced = [a for a in answers if a["metrics"]["speaking_span"] > 0]
@@ -85,6 +111,8 @@ async def build_report(sid: str, mode: str, language: str) -> dict:
             f"There was not enough speech to grade: {fluency['words']} words were recognised, and at least "
             f"{MIN_WORDS} are needed. Please check your microphone and take the test again.")
     result = await llm.grade(answers, fluency, pronunciation, mode, language)
+    if pronunciation and pronunciation.get("source") == "local":
+        result.pronunciation.band = pronunciation["band"]  # measured, so the language model does not decide it
     criteria = []
     for key, name in CRITERIA.items():
         item = getattr(result, key, None)

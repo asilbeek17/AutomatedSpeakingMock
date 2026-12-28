@@ -27,6 +27,9 @@ AZURE_REGION = os.getenv("AZURE_SPEECH_REGION", "").strip()
 AZURE_PARALLEL = int(os.getenv("AZURE_SPEECH_PARALLEL", "").strip() or 1)
 AZURE_LOCALE = os.getenv("AZURE_SPEECH_LOCALE", "").strip() or "en-US"
 
+# Free speech analysis on this computer, used when Azure is not set up. The folder holds whisper/ and phonemes/.
+SPEECH_DIR = Path(os.getenv("SPEAKINGMOCK_SPEECH_DIR", ROOT / "media"))
+
 # 16 kHz, 16-bit mono is 32 kB/s, so this allows about four minutes.
 MAX_AUDIO_BYTES = 8 * 1024 * 1024
 
