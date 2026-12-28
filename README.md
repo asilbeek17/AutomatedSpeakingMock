@@ -20,10 +20,11 @@ Open http://localhost:8000 in Google Chrome. Run the tests with `.venv/bin/pytho
 |---|---|
 | `app/exam.py` | Exam order and timing |
 | `app/questions.py` | Original question bank |
-| `app/llm.py`, `app/rubric.py` | Part 3 follow-ups and grading with Claude |
+| `app/llm.py`, `app/rubric.py` | Follow-up questions, grading and spoken feedback with Claude |
 | `app/speech.py` | Pauses, and transcript and pronunciation from Azure Speech |
 | `app/grading.py` | Builds the report |
 | `app/accounts.py` | Users, logins, schools and test allowances |
+| `static/parent.html` | Page where a parent gives or withdraws permission |
 | `app/clips.py` | Recorded examiner clips |
 | `evals/` | Compares our bands with known bands |
 | `static/` | The exam room |
@@ -40,12 +41,21 @@ Recordings and reports are stored in `data/`, which is not committed.
 
 A test is charged when grading starts and given back if grading fails.
 
+## Students under 18
+
+A student under 18 cannot record or be graded until a parent agrees through the private link the student sends them, or
+a teacher confirms that the school holds a signed form. A school's confirmation stops counting if the student leaves that
+school. When a parent withdraws permission, the student's recordings and reports are deleted.
+Nothing proves that the person who opens the link is the parent, so ask a lawyer whether that is enough in your country.
+To correct a mistyped date of birth: `.venv/bin/python manage.py set-birth-date student@example.com 2009-05-31`
+
 ## Examiner clips
 
 `docs/examiner-script.csv` lists every scripted line with its file name. Put each recording in `media/examiner/` under
 that name (`.mp4`, `.webm`, `.m4a` or `.mp3`), plus a silent looping `idle.mp4` of the examiner listening. Lines without
-a recording use the computer voice. When a Part 3 question has a recording, it is asked as written and Claude does not
-write a follow-up. Changing the wording of a line changes its file name, so recreate the script after editing questions:
+a recording use the computer voice. Claude normally writes the last question of each Part 1 topic and most of Part 3, to
+react to the answers. A question that has a recording is asked as written instead. The spoken feedback is different for
+every student, so it always uses the computer voice until a cloned voice is added. Changing the wording of a line changes its file name, so recreate the script after editing questions:
 `.venv/bin/python manage.py examiner-script > docs/examiner-script.csv`
 
 ## Checking the bands
@@ -58,6 +68,7 @@ This calls Claude and costs money.
 
 - Compare the bands with qualified examiners' bands on the same recordings.
 - Confirm how the Speaking average is rounded. It is currently rounded down to a half band (`overall_band`).
-- Add HTTPS (and set `COOKIE_SECURE=1`), email verification, password reset by email, payments, a retention period for recordings and verified parental consent for minors.
+- Add HTTPS (and set `COOKIE_SECURE=1`), email verification, password reset by email, payments and a retention period for recordings.
+- Have a native speaker and a lawyer check the Uzbek and Russian text in `static/parent.js`.
 - The live transcript uses Chrome's speech recognition, which sends audio to Google. List it in the privacy policy with
   Azure and Anthropic.

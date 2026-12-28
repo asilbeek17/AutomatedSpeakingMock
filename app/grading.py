@@ -75,16 +75,16 @@ async def _add_speech_evidence(sid: str, answers: list[dict]) -> tuple[dict | No
     return summary, None if summary else "Pronunciation was not graded because no clear speech was found."
 
 
-async def build_report(sid: str, mode: str) -> dict:
-    # The name check is not graded, as in the real test.
-    answers = [a for a in storage.get_answers(sid) if a["kind"] != "intro"]
+async def build_report(sid: str, mode: str, language: str) -> dict:
+    # The name and "are you ready?" are not graded.
+    answers = [a for a in storage.get_answers(sid) if a["part"] > 0]
     pronunciation, note = await _add_speech_evidence(sid, answers)
     fluency = speech.fluency_summary(answers)
     if fluency["words"] < MIN_WORDS:
         raise llm.GradingError(
             f"There was not enough speech to grade: {fluency['words']} words were recognised, and at least "
             f"{MIN_WORDS} are needed. Please check your microphone and take the test again.")
-    result = await llm.grade(answers, fluency, pronunciation, mode)
+    result = await llm.grade(answers, fluency, pronunciation, mode, language)
     criteria = []
     for key, name in CRITERIA.items():
         item = getattr(result, key, None)
@@ -92,10 +92,11 @@ async def build_report(sid: str, mode: str) -> dict:
     bands = [c["band"] for c in criteria if c["band"] is not None]
     return {
         "mode": mode,
+        "language": language,
         "overall": overall_band(bands) if len(bands) == len(CRITERIA) else None,
         "note": note,
         "criteria": criteria,
-        "summary": result.examiner_summary,
+        "spoken_feedback": result.spoken_feedback.model_dump(),
         "strengths": result.strengths,
         "mistakes": verified_mistakes(result.mistakes, answers),
         "study_plan": result.study_plan,
@@ -106,9 +107,9 @@ async def build_report(sid: str, mode: str) -> dict:
     }
 
 
-async def _run(sid: str, mode: str) -> None:
+async def _run(sid: str, mode: str, language: str) -> None:
     try:
-        report = await build_report(sid, mode)
+        report = await build_report(sid, mode, language)
     except llm.GradingError as e:
         storage.finish_scoring(sid, None, str(e))
     except Exception:
@@ -119,12 +120,12 @@ async def _run(sid: str, mode: str) -> None:
         storage.finish_scoring(sid, report)
 
 
-def start(sid: str, mode: str) -> str:
+def start(sid: str, state: dict) -> str:
     """Begin grading in the background. Returns "ok", "busy" or "no_tests"."""
     outcome = storage.begin_scoring(sid)
     if outcome != "ok":
         return outcome
-    task = asyncio.create_task(_run(sid, mode))
+    task = asyncio.create_task(_run(sid, state["mode"], state["language"]))
     _running.add(task)  # asyncio only keeps weak references to tasks
     task.add_done_callback(_running.discard)
     return "ok"

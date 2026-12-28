@@ -24,6 +24,7 @@
   <form id="auth-form" class="setup">
     <h2 id="auth-title">Create your account</h2>
     <label id="name-row">Name<input id="auth-name" autocomplete="name" maxlength="100"></label>
+    <label id="birth-row">Date of birth<input id="auth-birth" type="date" autocomplete="bday" min="1920-01-01"></label>
     <label>Email<input id="auth-email" type="email" autocomplete="email" required></label>
     <label>Password<input id="auth-password" type="password" autocomplete="new-password" minlength="8" required></label>
     <p id="auth-error" class="error" role="alert"></p>
@@ -36,7 +37,7 @@
 <main id="start" class="screen" hidden>
   <section class="intro">
     <h1>Practise the speaking test with an AI examiner</h1>
-    <p>You will answer spoken questions in three parts, just as in the real interview. Afterwards you get an estimated band for each criterion, your mistakes with corrections, and a study plan.</p>
+    <p>You will answer spoken questions in three parts, just as in the real interview. Afterwards you get an estimated band for each criterion, spoken feedback on each part, your mistakes with corrections, and a study plan.</p>
     <ul>
       <li>Find a quiet room and use headphones if you can.</li>
       <li>Your answer ends when you stop talking, or when you press “I’ve finished”.</li>
@@ -46,6 +47,13 @@
   </section>
   <section class="setup">
     <p id="tests-left"></p>
+    <div id="permission" class="note" hidden>
+      <h2>A parent needs to agree first</h2>
+      <p>You are under 18. Send this private link to your mother, father or guardian, for example on Telegram. When they have agreed, come back and reload this page.</p>
+      <p>If you study at a school that uses SpeakingMock, you can join it on your Account page instead, and your teacher can confirm your parent’s signed form.</p>
+      <button id="link-make" type="button">Get the link</button>
+      <div id="link-row" class="inline" hidden><label>Link for your parent<input id="link" readonly></label><button id="link-copy" type="button">Copy</button></div>
+    </div>
     <div class="preview"><video id="preview" autoplay muted playsinline></video><span id="preview-text">Your camera preview appears here</span></div>
     <label class="meter-label" for="meter">Microphone level</label>
     <meter id="meter" min="0" max="1" value="0"></meter>
@@ -54,7 +62,8 @@
       <label><input type="radio" name="mode" value="full" checked> Full test, 11 to 14 minutes</label>
       <label><input type="radio" name="mode" value="short"> Short practice, about 6 minutes, less reliable bands</label>
     </fieldset>
-    <label class="consent"><input type="checkbox" id="consent"> I agree to my voice being recorded and sent to speech and AI services for grading. If I am under 18, my parent or guardian agrees too.</label>
+    <label>Language of your feedback<select id="language"><option value="en">English</option><option value="uz">O‘zbekcha</option><option value="ru">Русский</option></select></label>
+    <label class="consent"><input type="checkbox" id="consent"> I agree to my voice being recorded and sent to speech and AI services for grading.</label>
     <button id="check">Turn on camera and microphone</button>
     <button id="begin" hidden>Start the test</button>
     <p id="start-error" class="error" role="alert"></p>

@@ -5,6 +5,7 @@ import random
 import struct
 import time
 import wave
+from datetime import date
 
 import pytest
 from fastapi.testclient import TestClient
@@ -34,7 +35,7 @@ ASSESSMENT = {
         {"criterion": "grammar", "quote": "She go to school", "correction": "She goes to school", "explanation": "x"},
         {"criterion": "grammar", "quote": "never said this", "correction": "y", "explanation": "x"},
     ],
-    "strengths": ["s"], "study_plan": ["p"], "examiner_summary": "ok",
+    "strengths": ["s"], "study_plan": ["p"], "spoken_feedback": {"part1": "one", "part2": "two", "part3": "three", "closing": "bye"},
 }
 SPEECH = "She go to school every day because it is near and I like it very much."
 
@@ -46,10 +47,10 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "MEDIA_DIR", tmp_path / "media")
     monkeypatch.setattr(server, "_attempts", {})
 
-    async def question(theme, history, scripted):
-        return f"Generated after {len(history)} answers?"
+    async def question(part, theme, history, scripted):
+        return f"Part {part}, generated after {len(history)} answers?"
 
-    async def grade(answers, fluency, pronunciation, mode):
+    async def grade(answers, fluency, pronunciation, mode, language):
         if pronunciation:
             return llm.FullAssessment(**ASSESSMENT, pronunciation=criterion(6))
         return llm.LanguageAssessment(**ASSESSMENT)
@@ -61,9 +62,10 @@ def client(tmp_path, monkeypatch):
         yield c
 
 
-def sign_up(c, email):
+def sign_up(c, email, birth_date="1990-01-01"):
     c.cookies.clear()
-    response = c.post("/api/signup", json={"email": email, "name": email.split("@")[0], "password": "correct horse"})
+    response = c.post("/api/signup", json={"email": email, "name": email.split("@")[0], "birth_date": birth_date,
+                                             "password": "correct horse"})
     assert response.status_code == 201, response.text
 
 
@@ -81,8 +83,8 @@ def submit(client, sid, seq, text=SPEECH, audio=None):
                        files={"audio": ("a.wav", audio or make_wav((1, 8000)), "audio/wav")})
 
 
-def take_exam(client, text=SPEECH, mode="short"):
-    session = client.post("/api/sessions", json={"mode": mode, "consent": True}).json()
+def take_exam(client, text=SPEECH, mode="short", language="en"):
+    session = client.post("/api/sessions", json={"mode": mode, "language": language, "consent": True}).json()
     step, steps = session["step"], [session["step"]]
     while step["kind"] != "end":
         response = submit(client, session["id"], step["seq"], text)
@@ -100,9 +102,11 @@ def take_exam(client, text=SPEECH, mode="short"):
 def test_full_exam_order_and_report(client):
     sid, steps, result = take_exam(client, mode="full")
     kinds = [s["kind"] for s in steps]
-    assert kinds == ["intro"] + ["part1"] * 12 + ["long_turn", "rounding"] + ["part3"] * 7 + ["end"]
-    assert steps[13]["prep_seconds"] == 60 and steps[13]["max_seconds"] == 120
-    assert steps[16]["text"] == "Generated after 1 answers?"
+    assert kinds == ["intro", "ready"] + ["part1"] * 12 + ["long_turn", "rounding"] + ["part3"] * 7 + ["end"]
+    assert steps[14]["prep_seconds"] == 60 and steps[14]["max_seconds"] == 120
+    generated = [i for i, s in enumerate(steps) if "generated" in s["text"]]
+    assert generated == [5, 9, 13, *range(17, 23)]  # the last question of each Part 1 topic, and Part 3 after the first
+    assert steps[9]["text"] == "Part 1, generated after 3 answers?" and steps[17]["text"] == "Part 3, generated after 1 answers?"
     report = result["report"]
     assert report["transcript"][12]["question"].startswith("Describe ")
     assert report["overall"] is None and report["criteria"][3]["band"] is None and report["note"]
@@ -133,6 +137,20 @@ def test_azure_failure_still_gives_language_bands(client, monkeypatch):
     assert report["overall"] is None and report["criteria"][0]["band"] == 6 and "failed" in report["note"]
 
 
+def test_feedback_uses_the_chosen_language(client, monkeypatch):
+    asked = []
+
+    async def grade(answers, fluency, pronunciation, mode, language):
+        asked.append(language)
+        return llm.LanguageAssessment(**ASSESSMENT)
+
+    monkeypatch.setattr(llm, "grade", grade)
+    report = take_exam(client, language="uz")[2]["report"]
+    assert asked == ["uz"] and report["language"] == "uz" and report["spoken_feedback"]["closing"] == "bye"
+    assert all(a["part"] > 0 for a in report["transcript"])
+    assert client.post("/api/sessions", json={"consent": True, "language": "xx"}).status_code == 422
+
+
 def test_silence_is_not_graded_and_can_be_retried(client):
     sid, _, result = take_exam(client, text="")
     assert result["status"] == "failed" and "not enough speech" in result["error"]
@@ -161,6 +179,7 @@ def test_delete_removes_recordings(client):
 
 def test_parts_end_on_time():
     state = exam.new_exam("full", 0, random.Random(1))
+    exam.advance(state, 5)
     exam.advance(state, 10)
     assert exam.advance(state, 10 + 285)["kind"] == "long_turn"
     exam.advance(state, 500)
@@ -288,7 +307,7 @@ def test_school_shares_tests_and_teacher_sees_only_own_students(client):
 
 def test_login_logout_and_account_deletion(client):
     sid = take_exam(client)[0]
-    assert client.post("/api/signup", json={"email": "ANA@example.com", "name": "x", "password": "12345678"}).status_code == 400
+    assert client.post("/api/signup", json={"email": "ANA@example.com", "name": "x", "birth_date": "1990-01-01", "password": "12345678"}).status_code == 400
     assert client.post("/api/login", json={"email": "ana@example.com", "password": "wrong"}).status_code == 400
     old = dict(client.cookies)
     client.post("/api/logout")
@@ -321,3 +340,97 @@ def test_script_lists_every_line_the_examiner_says():
         while state["step"]["kind"] != "end":
             step = exam.advance(state, 0)
             assert step["text"] in lines and step.get("start_text", exam.INTRO) in lines
+
+
+CHILD = f"{date.today().year - 14}-01-01"
+START = {"mode": "short", "consent": True}
+
+
+def test_age_is_counted_to_the_day():
+    assert not accounts.is_adult("2008-06-15", date(2026, 6, 14))
+    assert accounts.is_adult("2008-06-15", date(2026, 6, 15))
+    assert not accounts.is_adult("2008-02-29", date(2026, 2, 28)) and accounts.is_adult("2008-02-29", date(2026, 3, 1))
+    assert not accounts.is_adult(None)
+
+
+def test_sign_up_needs_a_sensible_birth_date(client):
+    body = {"email": "new@example.com", "name": "x", "password": "12345678"}
+    assert client.post("/api/signup", json=body).status_code == 422
+    assert client.post("/api/signup", json={**body, "birth_date": date.today().isoformat()}).status_code == 400
+
+
+def test_parent_can_give_and_withdraw_permission(client):
+    sign_up(client, "kid@example.com", CHILD)
+    assert client.get("/api/me").json()["needs_permission"] is True
+    assert client.post("/api/sessions", json=START).status_code == 403
+    link = client.post("/api/parent-link").json()
+    assert client.post("/api/parent-link").json() == link  # a link that was already sent keeps working
+    child_cookies = dict(client.cookies)
+
+    client.cookies.clear()  # the parent has no account
+    assert client.post("/api/parent/view", json={"token": "wrong"}).status_code == 404
+    assert client.post("/api/parent/view", json=link).json() == {"student": "kid", "approved": False}
+    form = {**link, "name": "Parent Name", "relationship": "mother", "language": "uz"}
+    assert client.post("/api/parent/approve", json={**form, "agree": False}).status_code == 422
+    assert client.post("/api/parent/approve", json={**form, "agree": True}).status_code == 204
+
+    client.cookies.update(child_cookies)
+    sid = take_exam(client)[0]
+    unfinished = client.post("/api/sessions", json=START).json()["id"]
+    assert client.post("/api/parent/withdraw", json=link).status_code == 204
+    assert client.get(f"/api/sessions/{sid}/report").status_code == 404
+    assert not (config.DATA_DIR / "recordings" / sid).exists()
+    assert submit(client, unfinished, 0).status_code == 403
+    assert client.post("/api/sessions", json=START).status_code == 403
+
+
+def test_withdrawing_during_grading_blocks_new_tests_and_can_be_repeated(client):
+    sign_up(client, "kid@example.com", CHILD)
+    link = client.post("/api/parent-link").json()
+    client.post("/api/parent/approve", json={**link, "name": "Parent Name", "relationship": "father", "language": "ru", "agree": True})
+    sid = client.post("/api/sessions", json=START).json()["id"]
+    assert storage.begin_scoring(sid) == "ok"
+    assert client.post("/api/parent/withdraw", json=link).status_code == 409
+    assert client.post("/api/sessions", json=START).status_code == 403
+    storage.finish_scoring(sid, None, "x")
+    assert client.post(f"/api/sessions/{sid}/regrade").status_code == 403
+    assert client.post("/api/parent/withdraw", json=link).status_code == 204
+    assert storage.get_session(sid) is None
+
+
+def test_school_permission_counts_only_in_that_school(client):
+    code, other = accounts.create_school("North School", 5), accounts.create_school("South School", 5)
+    sign_up(client, "other@example.com")
+    accounts.make_teacher("other@example.com", other)
+    sign_up(client, "teacher@example.com")
+    accounts.make_teacher("teacher@example.com", code)
+    sign_up(client, "kid@example.com", CHILD)
+    client.put("/api/school", json={"code": code})
+    assert client.post("/api/sessions", json=START).status_code == 403
+
+    log_in(client, "teacher@example.com")
+    student = client.get("/api/school/students").json()[0]
+    assert student["under_18"] is True and student["permission"] is None and "birth_date" not in student
+    path = f"/api/school/students/{student['id']}/permission"
+    log_in(client, "kid@example.com")
+    assert client.put(path).status_code == 403
+    log_in(client, "other@example.com")
+    assert client.put(path).status_code == 400
+    log_in(client, "teacher@example.com")
+    assert client.put(path).status_code == 204
+    assert client.get("/api/school/students").json()[0]["permission"] == "school"
+
+    log_in(client, "kid@example.com")
+    assert client.post("/api/sessions", json=START).status_code == 201
+    client.put("/api/school", json={"code": other})
+    assert client.post("/api/sessions", json=START).status_code == 403
+
+
+def test_older_database_gets_the_birth_date_column(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    with storage.connect() as con:
+        con.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL, password TEXT NOT NULL, "
+                    "role TEXT NOT NULL DEFAULT 'student', school_id INTEGER, tests_left INTEGER NOT NULL, created REAL NOT NULL)")
+    storage.init_schema()
+    storage.init_schema()
+    assert accounts.sign_up("a@example.com", "A", date(1990, 1, 1), "12345678")

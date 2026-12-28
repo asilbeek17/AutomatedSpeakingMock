@@ -3,6 +3,7 @@
 data/
 # Recordings of a real person: keep them out of git.
 media/
+/examiner/
 __pycache__/
 .pytest_cache/
 .DS_Store

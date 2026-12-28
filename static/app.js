@@ -3,7 +3,7 @@ const $ = (id) => document.getElementById(id);
 const RATE = 16000;
 const PART_NAMES = { 0: "", 1: "Part 1: Interview", 2: "Part 2: Long turn", 3: "Part 3: Discussion" };
 // Silence, in seconds, that ends an answer. The long turn only ends by button or time limit.
-const END_SILENCE = { intro: 2, part1: 2.5, rounding: 2.5, part3: 3.5 };
+const END_SILENCE = { intro: 2, ready: 1.2, part1: 2.5, rounding: 2.5, part3: 3.5 };
 const NO_SPEECH_LIMIT = 15;
 
 let stream, audioContext, sessionId;
@@ -123,7 +123,7 @@ speechSynthesis.addEventListener("voiceschanged", chooseVoice);
 chooseVoice();
 
 // Resolves to false if Chrome never started the sentence, which happens now and then.
-function speakSentence(sentence) {
+function speakSentence(sentence, spokenBy = voice, lang = "en-GB") {
   return new Promise((resolve) => {
     let started = false, settled = false;
     const settle = () => {
@@ -137,14 +137,17 @@ function speakSentence(sentence) {
     const startTimer = setTimeout(abandon, 1200);
     const endTimer = setTimeout(abandon, 4000 + sentence.length * 120);
     utterance = new SpeechSynthesisUtterance(sentence);
-    if (voice) utterance.voice = voice;
-    utterance.lang = "en-GB";
+    if (spokenBy) utterance.voice = spokenBy;
+    utterance.lang = lang;
     utterance.rate = 0.95;
     utterance.onstart = () => { started = true; clearTimeout(startTimer); };
     utterance.onend = utterance.onerror = settle;
     speechSynthesis.speak(utterance);
   });
 }
+
+// Chrome can stop partway through long passages, so speak one sentence at a time.
+const sentences = (text) => text.match(/[^.?!]+[.?!]*\s*/g) || [text];
 
 async function speak(text, clip) {
   $("status").textContent = "The examiner is speaking";
@@ -155,8 +158,7 @@ async function speak(text, clip) {
     return;
   }
   let heard = true;
-  // Chrome can stop partway through long passages, so speak one sentence at a time.
-  for (const sentence of text.match(/[^.?!]+[.?!]*\s*/g) || [text]) {
+  for (const sentence of sentences(text)) {
     let ok = false;
     for (let attempt = 0; attempt < 3 && !ok; attempt++) {
       ok = await speakSentence(sentence.trim());
@@ -169,7 +171,33 @@ async function speak(text, clip) {
   $("caption").textContent = heard ? "" : text;
 }
 
-/* Live transcript, used for Part 3 follow-ups and as a backup for grading. */
+/* Reading the feedback aloud, after the test */
+
+let reading = 0; // changes whenever reading must stop
+function stopReading() {
+  reading++;
+  if (!inProgress) speechSynthesis.cancel();
+}
+function feedbackVoice(language) {
+  return language === "en" ? voice : speechSynthesis.getVoices().find((v) => v.lang.startsWith(language)) || null;
+}
+async function readAloud(blocks, language) {
+  stopReading();
+  const mine = reading, reader = feedbackVoice(language);
+  for (const block of blocks) {
+    block.classList.add("now");
+    for (const sentence of sentences(block.textContent)) {
+      for (let attempt = 0, ok = false; attempt < 3 && !ok && reading === mine; attempt++) {
+        ok = await speakSentence(sentence.trim(), reader, reader.lang);
+        await sleep(150);
+      }
+    }
+    block.classList.remove("now");
+    if (reading !== mine) return;
+  }
+}
+
+/* Live transcript, used for follow-up questions and as a backup for grading. */
 
 function startTranscript() {
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -308,9 +336,11 @@ async function runExam(step) {
   await speak(step.text, step.clip);
   inProgress = false;
   closeDevices();
+  justFinished = sessionId;
   location.hash = `report=${sessionId}`;
 }
 
+let justFinished = null; // the test whose feedback should start by itself
 const goHome = () => { location.hash = ""; };
 
 /* Report */
@@ -329,6 +359,35 @@ function button(label, className, onClick) {
   const node = el("button", label, className);
   node.onclick = onClick;
   return node;
+}
+
+function feedbackSection(id, r) {
+  const wrap = el("div", null, "feedback"), left = el("div"), right = el("div"), tile = el("div", null, "tile examiner"), bars = el("div", null, "voice");
+  bars.append(...Array.from({ length: 5 }, () => el("i")));
+  tile.append(bars, el("span", "AI examiner", "name"));
+  left.append(tile);
+  const blocks = ["part1", "part2", "part3", "closing"].map((key) => el("p", r.spoken_feedback[key]));
+  ["Part 1", "Part 2", "Part 3", "To finish"].forEach((title, i) => right.append(el("h3", title), blocks[i]));
+  if (feedbackVoice(r.language)) {
+    let playing = false;
+    const toggle = button("Listen to the feedback", "", async () => {
+      if (playing) { stopReading(); return; }
+      playing = true;
+      toggle.textContent = "Stop";
+      tile.classList.add("speaking");
+      await readAloud(blocks, r.language);
+      playing = false;
+      toggle.textContent = "Listen to the feedback";
+      tile.classList.remove("speaking");
+    });
+    left.append(toggle);
+    if (justFinished === id) toggle.onclick();
+  } else {
+    left.append(el("p", "This computer has no voice for this language, so please read the feedback here."));
+  }
+  justFinished = null;
+  wrap.append(left, right);
+  return section("Your examiner’s feedback", wrap);
 }
 
 function renderReport(id, r, mine) {
@@ -388,7 +447,7 @@ function renderReport(id, r, mine) {
   page.replaceChildren(el("h1", "Your speaking report"), score);
   if (r.note) page.append(el("p", r.note, "note"));
   page.append(
-    section("Examiner’s summary", el("p", r.summary)),
+    feedbackSection(id, r),
     section("What you did well", list(r.strengths)),
     section("Your four criteria", criteria),
     section("Mistakes to fix", ...(mistakes.length ? mistakes : [el("p", "No clear mistakes were found.")])),
@@ -402,7 +461,7 @@ function renderReport(id, r, mine) {
 async function openReport(id) {
   const page = $("report");
   show("report");
-  page.replaceChildren(el("h1", "Reviewing your test"), el("p", "The examiner is listening to your answers and deciding each band. This can take a few minutes. You can keep this page open or come back to this address later."));
+  page.replaceChildren(el("h1", "Reviewing your test"), el("p", "The examiner is going through your answers, deciding each band and preparing your feedback. This can take a few minutes. You can keep this page open or come back to this address later."));
   while (location.hash === `#report=${id}`) {
     let result;
     try {
@@ -454,7 +513,7 @@ $("begin").onclick = async () => {
   try {
     const mode = document.querySelector("input[name=mode]:checked").value;
     const session = await api("/sessions", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode, consent: true }),
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode, language: $("language").value, consent: true }),
     });
     sessionId = session.id;
     onSamples = () => {};
@@ -476,7 +535,8 @@ function showAuthForm() {
   $("auth-title").textContent = signingUp ? "Create your account" : "Log in";
   $("auth-submit").textContent = signingUp ? "Create account" : "Log in";
   $("auth-switch").textContent = signingUp ? "I already have an account" : "Create a new account";
-  $("name-row").hidden = !signingUp;
+  $("name-row").hidden = $("birth-row").hidden = !signingUp;
+  $("auth-birth").required = signingUp;
   $("auth-password").autocomplete = signingUp ? "new-password" : "current-password";
   $("auth-error").textContent = "";
 }
@@ -487,7 +547,7 @@ $("auth-form").onsubmit = async (event) => {
   $("auth-submit").disabled = true;
   try {
     await sendJson(signingUp ? "/signup" : "/login", "POST", {
-      email: $("auth-email").value, password: $("auth-password").value, ...(signingUp && { name: $("auth-name").value }),
+      email: $("auth-email").value, password: $("auth-password").value, ...(signingUp && { name: $("auth-name").value, birth_date: $("auth-birth").value }),
     });
     $("auth-password").value = "";
     await route();
@@ -499,6 +559,18 @@ $("auth-form").onsubmit = async (event) => {
 function sendJson(path, method, body) {
   return api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 }
+
+$("link-make").onclick = async () => {
+  try {
+    $("link").value = `${location.origin}/parent.html#${(await api("/parent-link", { method: "POST" })).token}`;
+    $("link-make").hidden = true;
+    $("link-row").hidden = false;
+  } catch (error) { alert(error.message); }
+};
+$("link-copy").onclick = async () => {
+  $("link").select();
+  await navigator.clipboard.writeText($("link").value).then(() => { $("link-copy").textContent = "Copied"; }, () => {});
+};
 
 /* Tests, school and account pages */
 
@@ -527,11 +599,25 @@ async function historyPage() {
   return [el("h1", "My tests"), testTable(await api("/sessions"))];
 }
 
+function permissionRow(student) {
+  if (!student.under_18) return [];
+  if (student.permission === "parent") return [el("p", "Under 18. A parent has agreed online.")];
+  const path = `/school/students/${student.id}/permission`;
+  if (student.permission === "school") {
+    return [el("p", "Under 18. Your school has confirmed a signed parent form."),
+      act("Undo this confirmation", "quiet", () => api(path, { method: "DELETE" }))];
+  }
+  return [el("p", "Under 18. This student cannot take a test until a parent agrees.", "note"),
+    act("We have a signed parent form", "", async () => {
+      if (confirm(`Confirm that your school holds a form signed by a parent or guardian of ${student.name}, allowing voice recording and AI grading?`)) await api(path, { method: "PUT" });
+    })];
+}
+
 async function schoolPage() {
   const students = await api("/school/students");
   return [el("h1", me.school), el("p", "Students join with this code, on their Account page:"), el("p", me.join_code, "code"),
     el("p", `Tests left for the school: ${me.school_tests_left}`),
-    ...students.map((s) => section(`${s.name} (${s.email})`, testTable(s.tests))),
+    ...students.map((s) => section(`${s.name} (${s.email})`, ...permissionRow(s), testTable(s.tests))),
     ...(students.length ? [] : [el("p", "No students have joined yet.")])];
 }
 
@@ -594,13 +680,18 @@ async function route() {
   $("tests-left").textContent = me.tests_available
     ? `Tests left: ${me.tests_available}`
     : "You have no tests left. If your school uses SpeakingMock, join it on your Account page.";
-  $("check").disabled = me.tests_available < 1;
+  $("permission").hidden = !me.needs_permission;
+  $("link-make").hidden = false;
+  $("link-row").hidden = true;
+  $("link-copy").textContent = "Copy";
+  const blocked = me.needs_permission || me.tests_available < 1;
+  $("check").disabled = blocked;
   $("check").hidden = Boolean(stream);
   $("begin").hidden = !stream;
-  $("begin").disabled = me.tests_available < 1;
+  $("begin").disabled = blocked;
   show("start");
 }
-window.addEventListener("hashchange", route);
+window.addEventListener("hashchange", () => { stopReading(); route(); });
 route();
 if (!(window.SpeechRecognition || window.webkitSpeechRecognition)) {
   $("start-error").textContent = "Please use Google Chrome on a laptop. This browser does not support live speech recognition.";

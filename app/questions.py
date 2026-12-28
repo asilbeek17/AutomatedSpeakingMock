@@ -2,13 +2,13 @@
 
 # The first topic is always one of these, as in the real interview.
 PART1_OPENERS = [
-    {"topic": "where you live", "questions": [
+    {"topic": "where you live", "lead": "about the place where you live", "questions": [
         "What kind of place do you live in?",
         "What do you like most about your neighbourhood?",
         "Has the area changed much since you first lived there?",
         "Would you like to live somewhere else in the future?",
     ]},
-    {"topic": "your work or studies", "questions": [
+    {"topic": "your work or studies", "lead": "what you do", "questions": [
         "Do you work, or are you a student?",
         "Why did you choose that kind of work or subject?",
         "What part of your day do you find most interesting?",

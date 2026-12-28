@@ -1,6 +1,7 @@
 import secrets
 import time
 from contextlib import asynccontextmanager
+from datetime import date
 from typing import Annotated, Literal
 
 from fastapi import Cookie, Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
@@ -23,6 +24,7 @@ app = FastAPI(title="SpeakingMock", lifespan=lifespan)
 class SignUp(BaseModel):
     email: str = Field(max_length=200)
     name: str = Field(max_length=100)
+    birth_date: date
     password: str = Field(max_length=200)
 
 
@@ -35,8 +37,20 @@ class JoinSchool(BaseModel):
     code: str = Field(max_length=20)
 
 
+class ParentLink(BaseModel):
+    token: str = Field(max_length=100)
+
+
+class ParentPermission(ParentLink):
+    name: str = Field(max_length=100)
+    relationship: Literal["mother", "father", "guardian"]
+    language: Literal["uz", "ru", "en"]
+    agree: Literal[True]
+
+
 class NewSession(BaseModel):
     mode: Literal["full", "short"] = "full"
+    language: Literal["en", "uz", "ru"] = "en"
     consent: bool
 
 
@@ -65,6 +79,25 @@ def current_user(token: Annotated[str | None, Cookie(alias=COOKIE)] = None) -> d
 
 
 User = Annotated[dict, Depends(current_user)]
+
+
+def permitted_user(user: User) -> dict:
+    """For everything that records or grades a voice."""
+    if accounts.needs_permission(user):
+        raise HTTPException(403, "You are under 18, so a parent or your school must give permission first.")
+    return user
+
+
+PermittedUser = Annotated[dict, Depends(permitted_user)]
+
+
+def teacher(user: User) -> dict:
+    if user["role"] != "teacher" or user["school_id"] is None:
+        raise HTTPException(403, "Only teachers can do this")
+    return user
+
+
+Teacher = Annotated[dict, Depends(teacher)]
 
 
 def _own(sid: str, user: dict) -> dict:
@@ -98,7 +131,7 @@ async def account_error(_: Request, error: accounts.AccountError):
 @app.post("/api/signup", status_code=201)
 def sign_up(body: SignUp, request: Request, response: Response):
     _limit(f"signup:{request.client.host}", 20)
-    _log_in(response, accounts.sign_up(body.email, body.name, body.password))
+    _log_in(response, accounts.sign_up(body.email, body.name, body.birth_date, body.password))
 
 
 @app.post("/api/login", status_code=204)
@@ -116,11 +149,11 @@ def log_out(response: Response, token: Annotated[str | None, Cookie(alias=COOKIE
 
 @app.get("/api/me")
 def me(user: User):
-    teacher = user["role"] == "teacher"
+    is_teacher = user["role"] == "teacher"
     return {"name": user["name"], "email": user["email"], "role": user["role"], "school": user["school"],
-            "tests_available": accounts.tests_available(user),
-            "school_tests_left": user["school_tests_left"] if teacher else None,
-            "join_code": user["join_code"] if teacher else None}
+            "tests_available": accounts.tests_available(user), "needs_permission": accounts.needs_permission(user),
+            "school_tests_left": user["school_tests_left"] if is_teacher else None,
+            "join_code": user["join_code"] if is_teacher else None}
 
 
 @app.delete("/api/me", status_code=204)
@@ -143,10 +176,59 @@ def leave_school(user: User):
 
 
 @app.get("/api/school/students")
-def students(user: User):
-    if user["role"] != "teacher" or user["school_id"] is None:
-        raise HTTPException(403, "Only teachers can see this page")
-    return storage.list_students(user["school_id"])
+def students(user: Teacher):
+    listed = storage.list_students(user["school_id"])
+    for student in listed:
+        student["under_18"] = not accounts.is_adult(student.pop("birth_date"))
+    return listed
+
+
+@app.put("/api/school/students/{student_id}/permission", status_code=204)
+def confirm_permission(student_id: int, user: Teacher):
+    accounts.confirm_school_permission(user, student_id, True)
+
+
+@app.delete("/api/school/students/{student_id}/permission", status_code=204)
+def remove_permission(student_id: int, user: Teacher):
+    accounts.confirm_school_permission(user, student_id, False)
+
+
+# The parent has no account: the private link the student sends them is their access.
+
+@app.post("/api/parent-link")
+def parent_link(user: User):
+    if not accounts.needs_permission(user):
+        raise HTTPException(409, "You do not need a parent's permission")
+    return {"token": accounts.parent_link(user["id"])}
+
+
+def _student_for_link(token: str, request: Request) -> dict:
+    _limit(f"parent:{request.client.host}", 60)
+    student = accounts.student_for_link(token)
+    if student is None:
+        raise HTTPException(404, "This link is not valid")
+    return student
+
+
+@app.post("/api/parent/view")
+def parent_view(body: ParentLink, request: Request):
+    student = _student_for_link(body.token, request)
+    return {"student": student["name"], "approved": bool(student["approved"])}
+
+
+@app.post("/api/parent/approve", status_code=204)
+def parent_approve(body: ParentPermission, request: Request):
+    student = _student_for_link(body.token, request)
+    accounts.give_parent_permission(student["id"], body.name, body.relationship, body.language)
+
+
+@app.post("/api/parent/withdraw", status_code=204)
+def parent_withdraw(body: ParentLink, request: Request):
+    """Stop new tests and delete every recording and report."""
+    student = _student_for_link(body.token, request)
+    accounts.withdraw_permission(student["id"])  # first, so no new test can start while the old ones are deleted
+    if not storage.delete_tests(student["id"]):
+        raise HTTPException(409, "A test is being graded")
 
 
 @app.get("/api/config")
@@ -160,14 +242,14 @@ def my_tests(user: User):
 
 
 @app.post("/api/sessions", status_code=201)
-def create_session(body: NewSession, user: User):
+def create_session(body: NewSession, user: PermittedUser):
     if not body.consent:
         raise HTTPException(400, "Consent to recording is required")
     if accounts.tests_available(user) < 1:
         raise HTTPException(402, "You have no tests left.")
     sid = secrets.token_urlsafe(24)
     now = time.time()
-    state = exam.new_exam(body.mode, now)
+    state = exam.new_exam(body.mode, now, language=body.language)
     storage.create_session(sid, user["id"], now, state)
     return {"id": sid, "step": clips.for_browser(state["step"])}
 
@@ -175,7 +257,7 @@ def create_session(body: NewSession, user: User):
 @app.post("/api/sessions/{sid}/answers")
 async def submit_answer(
     sid: str,
-    user: User,
+    user: PermittedUser,
     seq: Annotated[int, Form()],
     audio: Annotated[UploadFile, File()],
     transcript: Annotated[str, Form(max_length=10_000)] = "",
@@ -200,17 +282,17 @@ async def submit_answer(
 
     now = time.time()
     question = None
-    scripted = state["card"]["part3"][min(state["p3_index"], len(state["card"]["part3"]) - 1)]
+    follow_up = exam.follow_up(state, now)
     # With a recorded clip, ask the scripted question: a new one would switch to the computer voice.
-    if exam.needs_generated_question(state, now) and not clips.url(scripted):
-        history = [a for a in storage.get_answers(sid) if a["kind"] == "part3"]
-        question = await llm.next_question(state["card"]["theme"], history, scripted)
+    if follow_up and not clips.url(follow_up["scripted"]):
+        history = [a for a in storage.get_answers(sid) if a["kind"] == step["kind"]][-follow_up["answers"]:]
+        question = await llm.next_question(follow_up["part"], follow_up["theme"], history, follow_up["scripted"])
         latest = _own(sid, user)["state"]
         if latest["seq"] != seq:
             return {"step": clips.for_browser(latest["step"])}  # a retry overtook this request while Claude was writing
     step = exam.advance(state, now, question)
     storage.save_state(sid, state)
-    if step["kind"] == "end" and grading.start(sid, state["mode"]) == "no_tests":
+    if step["kind"] == "end" and grading.start(sid, state) == "no_tests":
         storage.finish_scoring(sid, None, "You have no tests left. Your recording is saved and can be graded later.")
     return {"step": clips.for_browser(step)}
 
@@ -222,9 +304,9 @@ def get_report(sid: str, user: User):
 
 
 @app.post("/api/sessions/{sid}/regrade", status_code=202)
-async def regrade(sid: str, user: User):
+async def regrade(sid: str, user: PermittedUser):
     session = _own(sid, user)
-    outcome = grading.start(sid, session["state"]["mode"]) if session["status"] == "failed" else "busy"
+    outcome = grading.start(sid, session["state"]) if session["status"] == "failed" else "busy"
     if outcome == "no_tests":
         raise HTTPException(402, "You have no tests left.")
     if outcome != "ok":

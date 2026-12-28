@@ -77,10 +77,17 @@ textarea { width: 100%; min-height: 130px; padding: 10px; font: inherit; border:
 .mistake del { color: var(--red); }
 .mistake ins { color: var(--green); font-weight: 700; text-decoration: none; }
 .answer { border-top: 1px solid var(--line); padding: 14px 0; }
+.feedback { display: grid; grid-template-columns: minmax(200px, 300px) 1fr; gap: 28px; align-items: start; }
+.feedback .tile { height: 200px; }
+.feedback button { margin-top: 12px; }
+.feedback .now { background: var(--pink); border-radius: 6px; padding: 8px 12px; }
 audio { width: 100%; max-width: 420px; }
 .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 40px; }
-@media (max-width: 760px) { #start, #auth, .card, .score, .criteria { grid-template-columns: 1fr; } .tiles { grid-template-columns: 1fr; } }
-input:not([type]), input[type=email], input[type=password] { display: block; width: 100%; min-height: 44px; padding: 8px 10px; margin-top: 4px; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--soft); border-radius: 6px; }
+.langs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; }
+.parent { max-width: 680px; }
+select { display: block; width: 100%; min-height: 44px; padding: 8px 10px; margin-top: 4px; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--soft); border-radius: 6px; }
+@media (max-width: 760px) { #start, #auth, .card, .score, .criteria, .feedback { grid-template-columns: 1fr; } .tiles { grid-template-columns: 1fr; } }
+input:not([type]), input[type=date], input[type=email], input[type=password] { display: block; width: 100%; min-height: 44px; padding: 8px 10px; margin-top: 4px; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--soft); border-radius: 6px; }
 .table { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
 th, td { padding: 10px 14px 10px 0; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }

@@ -14,7 +14,17 @@ CREATE TABLE IF NOT EXISTS schools (
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL, password TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'student', school_id INTEGER REFERENCES schools(id),
-    tests_left INTEGER NOT NULL CHECK (tests_left >= 0), created REAL NOT NULL
+    tests_left INTEGER NOT NULL CHECK (tests_left >= 0), created REAL NOT NULL, birth_date TEXT
+);
+-- Permission for a student under 18. source is 'parent' (given through the link) or 'school' (a teacher confirmed
+-- that the school holds a signed form). A school's confirmation only counts while the student is in that school.
+CREATE TABLE IF NOT EXISTS permissions (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, source TEXT NOT NULL,
+    school_id INTEGER REFERENCES schools(id), given_by TEXT NOT NULL, relationship TEXT, language TEXT,
+    created REAL NOT NULL, PRIMARY KEY (user_id, source)
+);
+CREATE TABLE IF NOT EXISTS parent_links (
+    token TEXT PRIMARY KEY, user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS logins (
     token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires REAL NOT NULL
@@ -33,6 +43,10 @@ CREATE TABLE IF NOT EXISTS answers (
     PRIMARY KEY (session_id, seq)
 );
 """
+
+# For a query on "users u": who gave the permission that is valid now, or NULL. A parent's own answer comes first.
+PERMISSION = ("(SELECT p.source FROM permissions p WHERE p.user_id = u.id AND (p.source='parent' OR p.school_id = u.school_id) "
+              "ORDER BY p.source LIMIT 1)")
 
 
 @contextmanager
@@ -57,6 +71,8 @@ def init_schema() -> None:
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     with connect() as con:
         con.executescript(SCHEMA)
+        if "birth_date" not in [r["name"] for r in con.execute("PRAGMA table_info(users)")]:
+            con.execute("ALTER TABLE users ADD COLUMN birth_date TEXT")  # databases made before this column existed
 
 
 def init() -> None:
@@ -142,9 +158,10 @@ def list_tests(user_id: int) -> list[dict]:
 
 def list_students(school_id: int) -> list[dict]:
     with connect() as con:
-        users = con.execute("SELECT id, name, email FROM users WHERE school_id=? AND role='student' ORDER BY name",
-                            (school_id,)).fetchall()
-        return [{"name": u["name"], "email": u["email"], "tests": [
+        users = con.execute(f"SELECT id, name, email, birth_date, {PERMISSION} AS permission FROM users u "
+                            "WHERE school_id=? AND role='student' ORDER BY name", (school_id,)).fetchall()
+        return [{"id": u["id"], "name": u["name"], "email": u["email"], "birth_date": u["birth_date"],
+                 "permission": u["permission"], "tests": [
             _summary(r) for r in con.execute(
                 "SELECT * FROM sessions WHERE user_id=? AND status='done' ORDER BY created DESC", (u["id"],))]}
             for u in users]
@@ -184,6 +201,16 @@ def _delete_audio(sid: str) -> None:
 def delete_session(sid: str) -> None:
     _run("DELETE FROM sessions WHERE id=?", (sid,))
     _delete_audio(sid)
+
+
+def delete_tests(user_id: int) -> bool:
+    """Delete all of a student's tests. Returns False if one is still being graded, and keeps only that one."""
+    with connect() as con:
+        rows = con.execute("SELECT id, status FROM sessions WHERE user_id=?", (user_id,)).fetchall()
+    for row in rows:
+        if row["status"] != "scoring":
+            delete_session(row["id"])
+    return all(row["status"] != "scoring" for row in rows)
 
 
 def delete_user(user_id: int) -> None:

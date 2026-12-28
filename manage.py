@@ -4,6 +4,7 @@ import argparse
 import csv
 import getpass
 import sys
+from datetime import date
 
 from app import accounts, clips, storage
 
@@ -25,6 +26,9 @@ def main() -> None:
     p.add_argument("tests", type=int)
     p = commands.add_parser("set-password", help="set a new password for an account")
     p.add_argument("email")
+    p = commands.add_parser("set-birth-date", help="correct a date of birth, after checking a document")
+    p.add_argument("email")
+    p.add_argument("date", type=date.fromisoformat, help="YYYY-MM-DD")
     commands.add_parser("examiner-script", help="print every line the examiner must record, as CSV")
     args = parser.parse_args()
 
@@ -40,6 +44,8 @@ def main() -> None:
             accounts.grant_school(args.code, args.tests)
         elif args.command == "set-password":
             accounts.set_password(args.email, getpass.getpass("New password: "))
+        elif args.command == "set-birth-date":
+            accounts.set_birth_date(args.email, args.date)
         elif args.command == "examiner-script":
             out = csv.writer(sys.stdout)
             out.writerow(["file name", "recorded", "line"])

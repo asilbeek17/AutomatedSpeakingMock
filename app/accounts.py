@@ -6,6 +6,7 @@ import re
 import secrets
 import sqlite3
 import time
+from datetime import date
 
 from . import storage
 
@@ -39,18 +40,32 @@ def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def sign_up(email: str, name: str, password: str) -> int:
+def is_adult(birth_date: str | None, today: date | None = None) -> bool:
+    """An unknown birth date counts as under 18."""
+    if not birth_date:
+        return False
+    born, today = date.fromisoformat(birth_date), today or date.today()
+    return today.year - born.year - ((today.month, today.day) < (born.month, born.day)) >= 18
+
+
+def _check_birth_date(birth_date: date) -> None:
+    if not 5 <= date.today().year - birth_date.year <= 110:
+        raise AccountError("Please check your date of birth.")
+
+
+def sign_up(email: str, name: str, birth_date: date, password: str) -> int:
     email, name = email.strip().lower(), name.strip()
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
         raise AccountError("Please enter a valid email address.")
     if not name:
         raise AccountError("Please enter your name.")
+    _check_birth_date(birth_date)
     if len(password) < 8:
         raise AccountError("Your password needs at least 8 characters.")
     try:
         with storage.connect() as con:
-            return con.execute("INSERT INTO users (email, name, password, tests_left, created) VALUES (?,?,?,?,?)",
-                               (email, name, _pack(password), FREE_TESTS, time.time())).lastrowid
+            return con.execute("INSERT INTO users (email, name, password, tests_left, created, birth_date) VALUES (?,?,?,?,?,?)",
+                               (email, name, _pack(password), FREE_TESTS, time.time(), birth_date.isoformat())).lastrowid
     except sqlite3.IntegrityError as e:
         raise AccountError("There is already an account with this email. Please log in.") from e
 
@@ -82,11 +97,57 @@ def end_login(token: str) -> None:
 def user_for_login(token: str) -> dict | None:
     with storage.connect() as con:
         row = con.execute(
-            "SELECT u.id, u.email, u.name, u.role, u.tests_left, u.school_id, s.name AS school, "
+            "SELECT u.id, u.email, u.name, u.role, u.tests_left, u.school_id, u.birth_date, s.name AS school, "
+            f"{storage.PERMISSION} AS permission, "
             "s.tests_left AS school_tests_left, s.join_code FROM logins l JOIN users u ON u.id = l.user_id "
             "LEFT JOIN schools s ON s.id = u.school_id WHERE l.token_hash=? AND l.expires > ?",
             (_token_hash(token), time.time())).fetchone()
     return dict(row) if row else None
+
+
+def needs_permission(user: dict) -> bool:
+    """True for a student under 18 with no valid permission from a parent or their school."""
+    return not is_adult(user["birth_date"]) and not user["permission"]
+
+
+def parent_link(user_id: int) -> str:
+    """The same link every time, so one that was already sent keeps working."""
+    with storage.connect() as con:
+        con.execute("INSERT OR IGNORE INTO parent_links VALUES (?,?)", (secrets.token_urlsafe(24), user_id))
+        return con.execute("SELECT token FROM parent_links WHERE user_id=?", (user_id,)).fetchone()["token"]
+
+
+def student_for_link(token: str) -> dict | None:
+    with storage.connect() as con:
+        row = con.execute("SELECT u.id, u.name, EXISTS (SELECT 1 FROM permissions p WHERE p.user_id=u.id AND p.source='parent') "
+                          "AS approved FROM parent_links l JOIN users u ON u.id=l.user_id WHERE l.token=?", (token,)).fetchone()
+    return dict(row) if row else None
+
+
+def give_parent_permission(user_id: int, name: str, relationship: str, language: str) -> None:
+    if len(name.strip()) < 3:
+        raise AccountError("Please enter your full name.")
+    with storage.connect() as con:
+        con.execute("INSERT OR REPLACE INTO permissions VALUES (?,'parent',NULL,?,?,?,?)",
+                    (user_id, name.strip(), relationship, language, time.time()))
+
+
+def withdraw_permission(user_id: int) -> None:
+    """A parent's refusal also overrides what the school confirmed."""
+    with storage.connect() as con:
+        con.execute("DELETE FROM permissions WHERE user_id=?", (user_id,))
+
+
+def confirm_school_permission(teacher: dict, student_id: int, confirmed: bool) -> None:
+    with storage.connect() as con:
+        if not con.execute("SELECT 1 FROM users WHERE id=? AND school_id=? AND role='student'",
+                           (student_id, teacher["school_id"])).fetchone():
+            raise AccountError("This student is not in your school.")
+        if confirmed:
+            con.execute("INSERT OR REPLACE INTO permissions VALUES (?,'school',?,?,NULL,NULL,?)",
+                        (student_id, teacher["school_id"], teacher["email"], time.time()))
+        else:
+            con.execute("DELETE FROM permissions WHERE user_id=? AND source='school'", (student_id,))
 
 
 def tests_available(user: dict) -> int:
@@ -136,6 +197,11 @@ def grant_user(email: str, tests: int) -> None:
 
 def grant_school(code: str, tests: int) -> None:
     _changed("UPDATE schools SET tests_left=tests_left+? WHERE join_code=?", (tests, code.upper()), "No school has that code.")
+
+
+def set_birth_date(email: str, birth_date: date) -> None:
+    _check_birth_date(birth_date)
+    _changed("UPDATE users SET birth_date=? WHERE email=?", (birth_date.isoformat(), email.lower()), "No account has that email.")
 
 
 def set_password(email: str, password: str) -> None:
