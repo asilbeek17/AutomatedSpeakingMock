@@ -1,3 +1,5 @@
+import asyncio
+import logging
 import secrets
 import time
 from contextlib import asynccontextmanager
@@ -9,12 +11,30 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import accounts, clips, config, exam, grading, llm, speech, storage
+from . import accounts, clips, config, exam, grading, llm, speech, storage, voice
+
+log = logging.getLogger(__name__)
+_background: set[asyncio.Task] = set()
+
+
+def _in_background(work) -> None:
+    task = asyncio.create_task(work)
+    _background.add(task)  # asyncio only keeps a weak reference
+    task.add_done_callback(_background.discard)
+
+
+async def _load_voice() -> None:
+    try:
+        await asyncio.to_thread(voice.warm_up)
+    except Exception:  # the exam works without it
+        log.exception("The examiner's voice could not be loaded")
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     storage.init()
+    if voice.available():
+        _in_background(_load_voice())
     yield
 
 
@@ -242,7 +262,7 @@ def my_tests(user: User):
 
 
 @app.post("/api/sessions", status_code=201)
-def create_session(body: NewSession, user: PermittedUser):
+async def create_session(body: NewSession, user: PermittedUser):
     if not body.consent:
         raise HTTPException(400, "Consent to recording is required")
     if accounts.tests_available(user) < 1:
@@ -251,7 +271,8 @@ def create_session(body: NewSession, user: PermittedUser):
     now = time.time()
     state = exam.new_exam(body.mode, now, language=body.language)
     storage.create_session(sid, user["id"], now, state)
-    return {"id": sid, "step": clips.for_browser(state["step"])}
+    _in_background(llm.warm_up())
+    return {"id": sid, "step": clips.for_browser(state["step"], sid)}
 
 
 @app.post("/api/sessions/{sid}/answers")
@@ -266,7 +287,7 @@ async def submit_answer(
     state = session["state"]
     step = state["step"]
     if seq == step["seq"] - 1:
-        return {"step": clips.for_browser(step)}  # a retry of an answer we already have
+        return {"step": clips.for_browser(step, sid)}  # a retry of an answer we already have
     if session["status"] != "active" or step["kind"] == "end":
         raise HTTPException(409, "This test has finished")
     if seq != step["seq"]:
@@ -283,18 +304,33 @@ async def submit_answer(
     now = time.time()
     question = None
     follow_up = exam.follow_up(state, now)
-    # With a recorded clip, ask the scripted question: a new one would switch to the computer voice.
-    if follow_up and not clips.url(follow_up["scripted"]):
+    # Without the free voice, ask a question that has a recording as written: a new one would be in the computer voice.
+    if follow_up and (voice.available() or not clips.url(follow_up["scripted"])):
         history = [a for a in storage.get_answers(sid) if a["kind"] == step["kind"]][-follow_up["answers"]:]
         question = await llm.next_question(follow_up["part"], follow_up["theme"], history, follow_up["scripted"])
         latest = _own(sid, user)["state"]
         if latest["seq"] != seq:
-            return {"step": clips.for_browser(latest["step"])}  # a retry overtook this request while Claude was writing
+            return {"step": clips.for_browser(latest["step"], sid)}  # a retry overtook this request while Claude was writing
     step = exam.advance(state, now, question)
     storage.save_state(sid, state)
+    upcoming = exam.follow_up(state, now)
+    if upcoming:
+        so_far = [a for a in storage.get_answers(sid) if a["kind"] == step["kind"]]
+        so_far = so_far[-(upcoming["answers"] - 1):] if upcoming["answers"] > 1 else []
+        _in_background(llm.prepare_question(upcoming["part"], upcoming["theme"], so_far))
     if step["kind"] == "end" and grading.start(sid, state) == "no_tests":
         storage.finish_scoring(sid, None, "You have no tests left. Your recording is saved and can be graded later.")
-    return {"step": clips.for_browser(step)}
+    return {"step": clips.for_browser(step, sid)}
+
+
+@app.get("/api/sessions/{sid}/voice/{seq}/{part}")
+def get_voice(sid: str, seq: int, part: int, user: PermittedUser):
+    """One sentence of the current question, spoken, so that the first can play while the next is being made. It is made on request and not stored, because it can repeat what a student said."""
+    step = _own(sid, user)["state"]["step"]
+    parts = voice.sentences(step["text"])
+    if seq != step["seq"] or not 0 <= part < len(parts) or not voice.available():
+        raise HTTPException(404, "No voice for this question")
+    return Response(voice.speak(parts[part]), media_type="audio/wav", headers={"Cache-Control": "private, max-age=600"})
 
 
 @app.get("/api/sessions/{sid}/report")

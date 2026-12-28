@@ -1,5 +1,4 @@
 .venv/
-.venv-voice/
 .env
 data/
 # Recordings of a real person: keep them out of git.

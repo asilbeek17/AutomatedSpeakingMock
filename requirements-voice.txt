@@ -1,0 +1,2 @@
+# Optional: the free examiner voice. See "Examiner clips" in README.md.
+kokoro-onnx>=0.7,<0.8

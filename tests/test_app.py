@@ -12,7 +12,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import accounts, clips, config, exam, grading, llm, server, speech, storage
+from app import accounts, clips, config, exam, grading, llm, server, speech, storage, voice
 
 
 def make_wav(*segments, rate=16000):
@@ -48,6 +48,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "AZURE_KEY", "")
     monkeypatch.setattr(config, "LOCAL_MODEL", "")
     monkeypatch.setattr(config, "MEDIA_DIR", tmp_path / "media")
+    monkeypatch.setattr(voice, "available", lambda: False)
     monkeypatch.setattr(server, "_attempts", {})
 
     async def question(part, theme, history, scripted):
@@ -497,3 +498,35 @@ def test_a_long_take_is_cut_into_one_clip_per_line(tmp_path):
     for line in lines:
         with wave.open(str(tmp_path / "out" / f"{clips.key(line)}.wav")) as w:
             assert w.getnframes() / rate == pytest.approx(len(line) * 0.05 + 0.24, abs=0.01)
+
+
+def test_the_examiner_reacts_in_the_same_voice(client, monkeypatch):
+    config.MEDIA_DIR.mkdir()
+    for name, _ in clips.script():
+        (config.MEDIA_DIR / f"{name}.wav").write_bytes(b"x")
+
+    async def question(part, theme, history, scripted):
+        return "Really? Why is that?"
+
+    monkeypatch.setattr(llm, "next_question", question)
+    monkeypatch.setattr(voice, "speak", lambda text: text.encode())
+
+    def last_part1_question():
+        sid = client.post("/api/sessions", json={"mode": "short", "consent": True}).json()["id"]
+        return sid, [submit(client, sid, seq).json()["step"] for seq in range(3)][-1]
+
+    _, step = last_part1_question()
+    assert step["clip"].startswith("/examiner/")  # without the free voice, the recorded question is asked
+    monkeypatch.setattr(voice, "available", lambda: True)
+    sid, step = last_part1_question()
+    assert step["text"] == "Really? Why is that?" and step["clip"] == f"/api/sessions/{sid}/voice/3"
+    assert step["clip_parts"] == 2
+    assert [client.get(f"{step['clip']}/{i}").content for i in range(2)] == [b"Really?", b"Why is that?"]
+    assert client.get(f"{step['clip']}/2").status_code == client.get(f"/api/sessions/{sid}/voice/2/0").status_code == 404
+    client.cookies.clear()
+    assert client.get(step["clip"] + "/0").status_code == 401
+
+
+def test_voice_sentences():
+    assert voice.sentences("I see. Why? ") == ["I see.", "Why?"]
+    assert voice.sentences("Okay. Who taught you?") == ["Okay, Who taught you?"]

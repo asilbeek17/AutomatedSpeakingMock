@@ -6,7 +6,7 @@ import re
 import wave
 from pathlib import Path
 
-from . import config, exam
+from . import config, exam, voice
 
 EXTENSIONS = (".mp4", ".webm", ".m4a", ".mp3", ".wav")
 
@@ -31,8 +31,12 @@ def _find(name: str) -> str | None:
     return None
 
 
-def for_browser(step: dict) -> dict:
+def for_browser(step: dict, sid: str) -> dict:
+    """Add what the browser should play: a recording, or else the free voice if it is installed."""
+    live = f"/api/sessions/{sid}/voice/{step['seq']}" if voice.available() else None
     step = {**step, "clip": url(step["text"])}
+    if live and not step["clip"]:
+        step["clip"], step["clip_parts"] = live, len(voice.sentences(step["text"]))
     if "start_text" in step:
         step["start_clip"] = url(step["start_text"])
     return step

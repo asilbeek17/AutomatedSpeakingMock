@@ -9,6 +9,9 @@ load_dotenv(ROOT / ".env")
 DATA_DIR = Path(os.getenv("SPEAKINGMOCK_DATA_DIR", ROOT / "data"))
 STATIC_DIR = ROOT / "static"
 MEDIA_DIR = Path(os.getenv("SPEAKINGMOCK_MEDIA_DIR", ROOT / "media" / "examiner"))
+# The free voice for questions the examiner makes up during the test. Set EXAMINER_VOICE to nothing to turn it off.
+VOICE_DIR = Path(os.getenv("SPEAKINGMOCK_VOICE_DIR", ROOT / "media" / "kokoro"))
+EXAMINER_VOICE = os.getenv("EXAMINER_VOICE", "bm_george").strip()
 
 # Set to 1 when the site is served over HTTPS, so login cookies are never sent without it.
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "") == "1"

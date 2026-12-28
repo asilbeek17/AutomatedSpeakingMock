@@ -112,6 +112,26 @@ function playClip(url) {
   });
 }
 
+/* A question made up during the test arrives one sentence at a time. */
+async function playParts(url, count) {
+  const load = (i) => {
+    const part = fetch(`${url}/${i}`, { signal: AbortSignal.timeout(8000) }).then((r) => { if (!r.ok) throw new Error("no voice"); return r.blob(); });
+    part.catch(() => {}); // handled when its turn comes
+    return part;
+  };
+  try {
+    let next = load(0);
+    for (let i = 0; i < count; i++) {
+      const source = URL.createObjectURL(await next);
+      if (i + 1 < count) next = load(i + 1);
+      const played = await playClip(source);
+      URL.revokeObjectURL(source);
+      if (!played) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
 let voice = null;
 let utterance; // kept here because Chrome drops the "end" event of an utterance that is garbage collected
 function chooseVoice() {
@@ -149,10 +169,10 @@ function speakSentence(sentence, spokenBy = voice, lang = "en-GB") {
 // Chrome can stop partway through long passages, so speak one sentence at a time.
 const sentences = (text) => text.match(/[^.?!]+[.?!]*\s*/g) || [text];
 
-async function speak(text, clip) {
+async function speak(text, clip, parts) {
   $("status").textContent = "The examiner is speaking";
   $("examiner").classList.add("speaking");
-  if (clip && await playClip(clip)) {
+  if (clip && await (parts ? playParts(clip, parts) : playClip(clip))) {
     $("examiner").classList.remove("speaking");
     $("caption").textContent = "";
     return;
@@ -323,17 +343,17 @@ async function runExam(step) {
   while (step.kind !== "end") {
     $("part-label").textContent = PART_NAMES[step.part];
     if (step.kind !== "long_turn") $("card").hidden = true;
-    await speak(step.text, step.clip);
+    await speak(step.text, step.clip, step.clip_parts);
     if (step.kind === "long_turn") {
       await prepare(step);
       await speak(step.start_text, step.start_clip);
     }
     let answer;
-    while (!(answer = await record(step))) await speak(step.text, step.clip);
+    while (!(answer = await record(step))) await speak(step.text, step.clip, step.clip_parts);
     step = await send(step, answer);
   }
   $("part-label").textContent = "";
-  await speak(step.text, step.clip);
+  await speak(step.text, step.clip, step.clip_parts);
   inProgress = false;
   closeDevices();
   justFinished = sessionId;
