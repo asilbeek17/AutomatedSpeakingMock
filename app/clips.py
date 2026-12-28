@@ -20,12 +20,12 @@ def url(text: str) -> str | None:
 
 
 def idle_url() -> str | None:
-    """A silent, looping video of the examiner listening."""
-    return _find("idle")
+    """What is shown of the examiner between clips: a silent, looping video of them listening, or else a photo."""
+    return _find("idle", (".mp4", ".webm", ".jpg", ".png"))
 
 
-def _find(name: str) -> str | None:
-    for extension in EXTENSIONS:
+def _find(name: str, extensions: tuple[str, ...] = EXTENSIONS) -> str | None:
+    for extension in extensions:
         if (config.MEDIA_DIR / (name + extension)).is_file():
             return f"/examiner/{name}{extension}"
     return None

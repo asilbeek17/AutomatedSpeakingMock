@@ -93,6 +93,13 @@ function encodeWav(chunks) {
 
 async function setUpIdle(url) {
   if (!url) return;
+  if (/\.(jpg|png)$/.test(url)) {
+    // A photo does not move, so the sound bars stay to show when the examiner is speaking.
+    $("portrait").src = url;
+    $("portrait").hidden = false;
+    $("examiner").classList.add("photo");
+    return;
+  }
   $("idle").src = url;
   $("idle").hidden = false;
   document.querySelector(".voice").hidden = true;

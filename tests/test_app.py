@@ -582,3 +582,12 @@ def test_a_broken_up_recording_gets_no_pronunciation_band(client, monkeypatch):
     monkeypatch.setattr(listening, "dropouts", lambda recordings: 0.3)
     report = take_exam(client)[2]["report"]
     assert report["overall"] is None and "cuts in and out" in report["note"]
+
+
+def test_examiner_photo_is_used_until_there_is_a_video(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "MEDIA_DIR", tmp_path)
+    assert clips.idle_url() is None
+    (tmp_path / "idle.jpg").write_bytes(b"photo")
+    assert clips.idle_url() == "/examiner/idle.jpg"
+    (tmp_path / "idle.mp4").write_bytes(b"video")
+    assert clips.idle_url() == "/examiner/idle.mp4"

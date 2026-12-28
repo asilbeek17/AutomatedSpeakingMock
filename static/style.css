@@ -44,6 +44,10 @@ fieldset label, .consent { display: block; padding: 5px 0; }
 .tile { position: relative; background: #10241b; border-radius: 10px; overflow: hidden; display: grid; place-items: center; }
 .tile video { position: absolute; inset: 0; }
 #clip { z-index: 1; } /* above the idle video */
+#portrait { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 50% 20%; }
+.photo .voice { z-index: 2; position: absolute; right: 12px; bottom: 12px; height: 40px; gap: 5px; padding: 0 12px; border-radius: 4px; background: #04140dcc; visibility: hidden; }
+.photo.speaking .voice { visibility: visible; }
+.photo .voice i { width: 5px; height: 8px; }
 .name { z-index: 2; position: absolute; left: 12px; bottom: 12px; background: #04140dcc; color: #fff; padding: 3px 10px; border-radius: 4px; font-size: 15px; }
 .examiner { background: #00603e; }
 .voice { display: flex; align-items: center; gap: 10px; height: 120px; }

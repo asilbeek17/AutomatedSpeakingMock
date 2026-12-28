@@ -79,7 +79,7 @@ To correct a mistyped date of birth: `.venv/bin/python manage.py set-birth-date 
 ## Examiner clips
 
 `docs/examiner-script.csv` lists every scripted line with its file name. Put each recording in `media/examiner/` under
-that name (`.mp4`, `.webm`, `.m4a`, `.mp3` or `.wav`), plus a silent looping `idle.mp4` of the examiner listening. Lines without
+that name (`.mp4`, `.webm`, `.m4a`, `.mp3` or `.wav`), plus a silent looping `idle.mp4` of the examiner listening, or a photo of them as `idle.jpg`. Lines without
 a recording use the computer voice. Claude normally writes the last question of each Part 1 topic and most of Part 3, to
 react to the answers. A question that has a recording is asked as written instead, unless the free voice below is installed. The spoken feedback is different for
 every student, so it always uses the computer voice until a cloned voice is added. Changing the wording of a line changes its file name, so recreate the script after editing questions:
