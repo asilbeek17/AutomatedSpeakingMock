@@ -35,11 +35,18 @@ def for_browser(step: dict, sid: str) -> dict:
     """Add what the browser should play: a recording, or else the free voice if it is installed."""
     live = f"/api/sessions/{sid}/voice/{step['seq']}" if voice.available() else None
     step = {**step, "clip": url(step["text"])}
-    if live and not step["clip"]:
+    pieces = [url(piece) for piece in exam.split_reaction(step["text"]) or ()]
+    if not step["clip"] and pieces and all(pieces):
+        step["clip"], step["clip_parts"] = pieces[0], pieces
+    elif live and not step["clip"]:
         step["clip"], step["clip_parts"] = live, len(voice.sentences(step["text"]))
     if "start_text" in step:
         step["start_clip"] = url(step["start_text"])
     return step
+
+
+def reactions_recorded() -> bool:
+    return all(url(reaction) for reaction in exam.REACTIONS)
 
 
 def script() -> list[tuple[str, str]]:

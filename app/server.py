@@ -305,16 +305,24 @@ async def submit_answer(
     question = None
     follow_up = exam.follow_up(state, now)
     # Without the free voice, ask a question that has a recording as written: a new one would be in the computer voice.
-    if follow_up and (voice.available() or not clips.url(follow_up["scripted"])):
+    # When the examiner's reactions are recorded, a reaction and a recorded question keep the whole test in one voice.
+    recorded = not config.LIVE_QUESTIONS and clips.reactions_recorded()
+    if follow_up and (recorded or voice.available() or not clips.url(follow_up["scripted"])):
         history = [a for a in storage.get_answers(sid) if a["kind"] == step["kind"]][-follow_up["answers"]:]
-        question = await llm.next_question(follow_up["part"], follow_up["theme"], history, follow_up["scripted"])
+        if recorded:
+            question = exam.react(await llm.choose_reaction(storage.get_answers(sid)), follow_up["scripted"])
+        else:
+            question = await llm.next_question(follow_up["part"], follow_up["theme"], history, follow_up["scripted"])
         latest = _own(sid, user)["state"]
         if latest["seq"] != seq:
             return {"step": clips.for_browser(latest["step"], sid)}  # a retry overtook this request while Claude was writing
     step = exam.advance(state, now, question)
     storage.save_state(sid, state)
     upcoming = exam.follow_up(state, now)
-    if upcoming:
+    if upcoming and recorded:
+        # The model reads its instructions while the student is still answering, so the real choice is quick.
+        _in_background(llm.choose_reaction([{"question": step["text"], "transcript": ""}]))
+    elif upcoming:
         so_far = [a for a in storage.get_answers(sid) if a["kind"] == step["kind"]]
         so_far = so_far[-(upcoming["answers"] - 1):] if upcoming["answers"] > 1 else []
         _in_background(llm.prepare_question(upcoming["part"], upcoming["theme"], so_far))

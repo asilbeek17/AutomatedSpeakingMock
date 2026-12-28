@@ -12,6 +12,8 @@ MEDIA_DIR = Path(os.getenv("SPEAKINGMOCK_MEDIA_DIR", ROOT / "media" / "examiner"
 # The free voice for questions the examiner makes up during the test. Set EXAMINER_VOICE to nothing to turn it off.
 VOICE_DIR = Path(os.getenv("SPEAKINGMOCK_VOICE_DIR", ROOT / "media" / "kokoro"))
 EXAMINER_VOICE = os.getenv("EXAMINER_VOICE", "bm_george").strip()
+# Set to 1 to always let the examiner make up questions during the test, even when their reactions are recorded.
+LIVE_QUESTIONS = os.getenv("LIVE_QUESTIONS", "").strip() == "1"
 
 # Set to 1 when the site is served over HTTPS, so login cookies are never sent without it.
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "") == "1"

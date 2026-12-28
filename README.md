@@ -85,6 +85,9 @@ react to the answers. A question that has a recording is asked as written instea
 every student, so it always uses the computer voice until a cloned voice is added. Changing the wording of a line changes its file name, so recreate the script after editing questions:
 `.venv/bin/python manage.py examiner-script > docs/examiner-script.csv`
 
+When the short reactions in `app/exam.py` are recorded too, the AI picks the one that suits each answer and a recorded
+question follows, so the whole test is in one voice. Set `LIVE_QUESTIONS=1` in `.env` to have questions made up instead.
+
 ### Free voice
 
 [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) (Apache 2.0) runs on this computer. Download `kokoro-v1.0.onnx` and

@@ -120,10 +120,13 @@ function playClip(url) {
   });
 }
 
-/* A question made up during the test arrives one sentence at a time. */
-async function playParts(url, count) {
+/* A question in several pieces: a recorded reaction and question, or one made up during the test, sentence by sentence. */
+async function playParts(url, parts) {
+  // `parts` is a list of recordings, or how many sentences the server can make.
+  const urls = Array.isArray(parts) ? parts : Array.from({ length: parts }, (_, i) => `${url}/${i}`);
+  const count = urls.length;
   const load = (i) => {
-    const part = fetch(`${url}/${i}`, { signal: AbortSignal.timeout(8000) }).then((r) => { if (!r.ok) throw new Error("no voice"); return r.blob(); });
+    const part = fetch(urls[i], { signal: AbortSignal.timeout(8000) }).then((r) => { if (!r.ok) throw new Error("no voice"); return r.blob(); });
     part.catch(() => {}); // handled when its turn comes
     return part;
   };

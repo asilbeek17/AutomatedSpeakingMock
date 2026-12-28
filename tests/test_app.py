@@ -501,7 +501,49 @@ def test_a_long_take_is_cut_into_one_clip_per_line(tmp_path):
             assert w.getnframes() / rate == pytest.approx(len(line) * 0.05 + 0.24, abs=0.01)
 
 
+def test_recorded_reactions_keep_the_test_in_one_voice(client, monkeypatch):
+    config.MEDIA_DIR.mkdir()
+    for name, _ in clips.script():
+        (config.MEDIA_DIR / f"{name}.wav").write_bytes(b"x")
+    monkeypatch.setattr(voice, "available", lambda: True)
+
+    async def reaction(history):
+        return "That sounds like fun."
+
+    monkeypatch.setattr(llm, "choose_reaction", reaction)
+    for mode in exam.MODES:
+        session = client.post("/api/sessions", json={"mode": mode, "consent": True}).json()
+        step, reactions = session["step"], 0
+        while step["kind"] != "end":
+            step = submit(client, session["id"], step["seq"]).json()["step"]
+            assert step["clip"].startswith("/examiner/")
+            if "clip_parts" in step:
+                reactions += 1
+                said, question = exam.split_reaction(step["text"])
+                assert step["clip_parts"] == [clips.url(said), clips.url(question)]
+                assert not question.startswith(("Okay", "I see"))
+        assert reactions >= 2
+
+
+def test_reaction_falls_back_to_the_neutral_one(monkeypatch):
+    history = [{"question": "Do you walk?", "transcript": "Yes, every day."}]
+    monkeypatch.setattr(config, "LOCAL_MODEL", "test")
+
+    async def answer(*args, **kwargs):
+        return replies.pop()
+
+    monkeypatch.setattr(llm, "_ask_local", answer)
+    replies = ["99", "not a number", "3"]
+    chosen = [asyncio.run(llm.choose_reaction(history)) for _ in range(3)]
+    neutral = list(exam.REACTIONS)[0]
+    assert chosen == ["That sounds like fun.", neutral, neutral]
+    replies = ["3"]  # the last two reactions are not repeated
+    history = [{"question": f"{r} And you?", "transcript": "I play."} for r in (neutral, "That sounds like fun.")]
+    assert asyncio.run(llm.choose_reaction(history)) not in (neutral, "That sounds like fun.")
+
+
 def test_the_examiner_reacts_in_the_same_voice(client, monkeypatch):
+    monkeypatch.setattr(config, "LIVE_QUESTIONS", True)
     config.MEDIA_DIR.mkdir()
     for name, _ in clips.script():
         (config.MEDIA_DIR / f"{name}.wav").write_bytes(b"x")

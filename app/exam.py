@@ -24,6 +24,21 @@ END = ("Okay, thank you. This is the end of our speaking exam. It was very nice 
        "through my notes, and then I will give you some feedback and tips.")
 ACKNOWLEDGE = ["", "Okay. ", "I see. "]  # said before the second and third question of a topic
 
+# Short reactions that can be recorded once and said before a recorded question. The first suits any answer.
+REACTIONS = {
+    "I see what you mean.": "any ordinary answer",
+    "Oh, that sounds nice.": "something pleasant, such as a place, a meal or a present",
+    "That sounds like fun.": "an activity they enjoy",
+    "That's interesting.": "an unusual fact or detail",
+    "Oh, really? I didn't expect that.": "something surprising",
+    "That makes sense.": "a clear reason or explanation",
+    "I can understand that.": "a feeling, a worry or a dislike",
+    "That must be difficult sometimes.": "a problem, hard work or stress",
+    "Oh, I'm sorry to hear that.": "something sad, such as an illness or a loss",
+    "That's one way to look at it.": "a strong or one-sided opinion",
+    "All right, thank you.": "a very short, empty or confused answer",
+}
+
 PART1_ANSWER_SECONDS = 40
 PART3_ANSWER_SECONDS = 75
 
@@ -76,6 +91,19 @@ def _part3_opening(card: dict, question: str) -> str:
             f"{card['theme']}. {question}")
 
 
+def react(reaction: str, scripted: str) -> str:
+    """A scripted question with a reaction in place of its usual "Okay." or "I see."."""
+    return f"{reaction} {_without_acknowledgement(scripted)}"
+
+
+def _without_acknowledgement(line: str) -> str:
+    return next((line.removeprefix(a) for a in ACKNOWLEDGE if a and line.startswith(a)), line)
+
+
+def split_reaction(text: str) -> tuple[str, str] | None:
+    return next(((r, text.removeprefix(r).strip()) for r in REACTIONS if text.startswith(r + " ")), None)
+
+
 def all_lines() -> list[str]:
     """Every scripted line the examiner can say, exactly as spoken, in exam order."""
     lines = [INTRO, READY]
@@ -86,7 +114,11 @@ def all_lines() -> list[str]:
     lines += [CARD_INTRO, CARD_START]
     for card in questions.PART2_CARDS:
         lines += [_rounding(card), _part3_opening(card, card["part3"][0]), *card["part3"][1:]]
-    return [*lines, END]
+    # The last question of a topic can follow a reaction, so it is also needed without "Okay." or "I see.".
+    last = {cfg["p1_per_topic"] - 1 for cfg in MODES.values()}
+    for i, topic in enumerate(questions.PART1_OPENERS + questions.PART1_TOPICS):
+        lines += [_without_acknowledgement(_topic_line(topic, i < len(questions.PART1_OPENERS), j)) for j in sorted(last)]
+    return list(dict.fromkeys([*lines, END, *REACTIONS]))
 
 
 def follow_up(state: dict, now: float) -> dict | None:
