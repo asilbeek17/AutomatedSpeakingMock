@@ -1,0 +1,608 @@
+"use strict";
+const $ = (id) => document.getElementById(id);
+const RATE = 16000;
+const PART_NAMES = { 0: "", 1: "Part 1: Interview", 2: "Part 2: Long turn", 3: "Part 3: Discussion" };
+// Silence, in seconds, that ends an answer. The long turn only ends by button or time limit.
+const END_SILENCE = { intro: 2, part1: 2.5, rounding: 2.5, part3: 3.5 };
+const NO_SPEECH_LIMIT = 15;
+
+let stream, audioContext, sessionId;
+let onSamples = () => {};
+let inProgress = false;
+let me = null;
+
+function show(id) {
+  for (const screen of document.querySelectorAll(".screen")) screen.hidden = screen.id !== id;
+}
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function api(path, options) {
+  let response;
+  try {
+    response = await fetch("/api" + path, options);
+  } catch {
+    throw new Error("The server could not be reached. Check your connection.");
+  }
+  if (response.status === 204) return null;
+  if (response.status === 401 && me) {
+    me = null;
+    if (!inProgress) route();
+  }
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof body.detail === "string" ? body.detail : `Request failed (${response.status})`);
+  return body;
+}
+
+/* Devices */
+
+async function openDevices() {
+  const audio = { echoCancellation: true, noiseSuppression: false, autoGainControl: true };
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio, video: { width: 1280, height: 720 } });
+  } catch (error) {
+    // A missing camera should not stop someone from taking the test; a missing microphone must.
+    stream = await navigator.mediaDevices.getUserMedia({ audio });
+    $("preview-text").textContent = "No camera available. You can still take the test.";
+  }
+  if (stream.getVideoTracks().length) $("preview").srcObject = $("self").srcObject = stream;
+  audioContext = new AudioContext({ sampleRate: RATE });
+  await audioContext.audioWorklet.addModule("recorder-worklet.js");
+  const recorder = new AudioWorkletNode(audioContext, "recorder", { numberOfOutputs: 0, channelCount: 1, channelCountMode: "explicit" });
+  recorder.port.onmessage = (event) => onSamples(event.data);
+  audioContext.createMediaStreamSource(stream).connect(recorder);
+}
+
+function closeDevices() {
+  onSamples = () => {};
+  if (stream) stream.getTracks().forEach((track) => track.stop());
+  if (audioContext) audioContext.close();
+  stream = audioContext = null;
+}
+
+function loudness(samples) {
+  let sum = 0;
+  for (const s of samples) sum += s * s;
+  return Math.sqrt(sum / samples.length);
+}
+
+function encodeWav(chunks) {
+  const length = chunks.reduce((n, c) => n + c.length, 0);
+  const view = new DataView(new ArrayBuffer(44 + length * 2));
+  const text = (at, s) => [...s].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+  text(0, "RIFF"); view.setUint32(4, 36 + length * 2, true); text(8, "WAVEfmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, RATE, true); view.setUint32(28, RATE * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  text(36, "data"); view.setUint32(40, length * 2, true);
+  let at = 44;
+  for (const chunk of chunks) for (const s of chunk) {
+    view.setInt16(at, Math.max(-1, Math.min(1, s)) * 32767, true);
+    at += 2;
+  }
+  return new Blob([view], { type: "audio/wav" });
+}
+
+/* Examiner voice. A recorded clip of the examiner is used when there is one, and the computer voice when not. */
+
+async function setUpIdle(url) {
+  if (!url) return;
+  $("idle").src = url;
+  $("idle").hidden = false;
+  document.querySelector(".voice").hidden = true;
+}
+
+function playClip(url) {
+  return new Promise((resolve) => {
+    const video = $("clip");
+    let timer;
+    const finish = (ok) => { clearTimeout(timer); video.onended = video.onerror = null; video.hidden = true; resolve(ok); };
+    // Give up if the clip cannot load, but let a clip that is playing run to its end.
+    timer = setTimeout(() => finish(false), 8000);
+    video.onended = () => finish(true);
+    video.onerror = () => finish(false);
+    video.onplaying = () => { clearTimeout(timer); video.hidden = video.videoWidth === 0; };
+    video.src = url;
+    video.play().catch(() => finish(false));
+  });
+}
+
+let voice = null;
+let utterance; // kept here because Chrome drops the "end" event of an utterance that is garbage collected
+function chooseVoice() {
+  const english = speechSynthesis.getVoices().filter((v) => v.lang.startsWith("en"));
+  const british = english.filter((v) => v.lang === "en-GB");
+  voice = british.find((v) => v.name.startsWith("Daniel")) || british.find((v) => v.localService) || british[0] || english[0] || null;
+}
+speechSynthesis.addEventListener("voiceschanged", chooseVoice);
+chooseVoice();
+
+// Resolves to false if Chrome never started the sentence, which happens now and then.
+function speakSentence(sentence) {
+  return new Promise((resolve) => {
+    let started = false, settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(startTimer);
+      clearTimeout(endTimer);
+      resolve(started);
+    };
+    const abandon = () => { settle(); speechSynthesis.cancel(); };
+    const startTimer = setTimeout(abandon, 1200);
+    const endTimer = setTimeout(abandon, 4000 + sentence.length * 120);
+    utterance = new SpeechSynthesisUtterance(sentence);
+    if (voice) utterance.voice = voice;
+    utterance.lang = "en-GB";
+    utterance.rate = 0.95;
+    utterance.onstart = () => { started = true; clearTimeout(startTimer); };
+    utterance.onend = utterance.onerror = settle;
+    speechSynthesis.speak(utterance);
+  });
+}
+
+async function speak(text, clip) {
+  $("status").textContent = "The examiner is speaking";
+  $("examiner").classList.add("speaking");
+  if (clip && await playClip(clip)) {
+    $("examiner").classList.remove("speaking");
+    $("caption").textContent = "";
+    return;
+  }
+  let heard = true;
+  // Chrome can stop partway through long passages, so speak one sentence at a time.
+  for (const sentence of text.match(/[^.?!]+[.?!]*\s*/g) || [text]) {
+    let ok = false;
+    for (let attempt = 0; attempt < 3 && !ok; attempt++) {
+      ok = await speakSentence(sentence.trim());
+      await sleep(150); // starting the next sentence immediately makes Chrome stall
+    }
+    heard = heard && ok;
+  }
+  $("examiner").classList.remove("speaking");
+  // Never leave a candidate without the question: show it if it could not be spoken.
+  $("caption").textContent = heard ? "" : text;
+}
+
+/* Live transcript, used for Part 3 follow-ups and as a backup for grading. */
+
+function startTranscript() {
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Recognition) return { stop: async () => "" };
+  const finished = [];
+  let current = [], active = true, ended = () => {};
+  const recognition = new Recognition();
+  recognition.lang = "en-US";
+  recognition.continuous = true;
+  recognition.interimResults = true;
+  recognition.onresult = (event) => { current = [...event.results].map((r) => r[0].transcript.trim()); };
+  recognition.onerror = (event) => {
+    if (event.error === "not-allowed" || event.error === "service-not-allowed") active = false;
+  };
+  recognition.onend = () => {
+    finished.push(...current);
+    current = [];
+    if (active) { try { recognition.start(); } catch { ended(); } } else ended();
+  };
+  recognition.start();
+  return {
+    async stop() {
+      active = false;
+      const closed = new Promise((resolve) => { ended = resolve; });
+      recognition.stop();
+      await Promise.race([closed, sleep(1500)]);
+      return [...finished, ...current].join(" ");
+    },
+  };
+}
+
+/* Exam */
+
+function formatTime(seconds) {
+  const s = Math.max(0, Math.ceil(seconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function record(step) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    const transcript = startTranscript();
+    const silenceLimit = END_SILENCE[step.kind];
+    let seconds = 0, spoken = 0, quiet = 0, noise = 0.01, done = false;
+    $("status").textContent = "Your turn to speak";
+    $("finish").hidden = false;
+    $("repeat").hidden = step.kind === "long_turn";
+
+    async function end(repeat) {
+      if (done) return;
+      done = true;
+      onSamples = () => {};
+      $("finish").hidden = $("repeat").hidden = true;
+      $("timer").textContent = "";
+      $("status").textContent = repeat ? "" : "One moment";
+      const text = await transcript.stop();
+      resolve(repeat ? null : { audio: encodeWav(chunks), text });
+    }
+    onSamples = (samples) => {
+      chunks.push(samples);
+      const length = samples.length / RATE;
+      const level = loudness(samples);
+      seconds += length;
+      // Follow the background noise down quickly and up slowly.
+      noise = level < noise ? noise * 0.9 + level * 0.1 : Math.min(0.03, noise * 1.0005);
+      if (level > Math.max(0.008, noise * 3)) { spoken += length; quiet = 0; } else quiet += length;
+      if (step.kind === "long_turn") $("timer").textContent = formatTime(step.max_seconds - seconds);
+      if (spoken > 0.4) $("repeat").hidden = true;
+      if (seconds >= step.max_seconds) end(false);
+      else if (silenceLimit && spoken > 0.4 && quiet >= silenceLimit) end(false);
+      else if (silenceLimit && spoken <= 0.4 && seconds >= NO_SPEECH_LIMIT) end(false);
+    };
+    $("finish").onclick = () => end(false);
+    $("repeat").onclick = () => end(true);
+  });
+}
+
+async function prepare(step) {
+  $("card-topic").textContent = step.card.topic;
+  $("card-points").replaceChildren(...step.card.points.map((p) => el("li", p)));
+  $("card-final").textContent = step.card.final;
+  $("notes").value = "";
+  $("card").hidden = false;
+  $("status").textContent = "Preparation time";
+  $("finish").textContent = "I’m ready to speak";
+  $("finish").hidden = false;
+  await new Promise((resolve) => {
+    const endsAt = Date.now() + step.prep_seconds * 1000;
+    const tick = setInterval(() => {
+      $("timer").textContent = formatTime((endsAt - Date.now()) / 1000);
+      if (Date.now() >= endsAt) finish();
+    }, 200);
+    const finish = () => { clearInterval(tick); resolve(); };
+    $("finish").onclick = finish;
+  });
+  $("finish").hidden = true;
+  $("finish").textContent = "I’ve finished";
+  $("timer").textContent = "";
+}
+
+async function send(step, answer) {
+  for (;;) {
+    const form = new FormData();
+    form.append("seq", step.seq);
+    form.append("transcript", answer.text.slice(0, 10000));
+    form.append("audio", answer.audio, "answer.wav");
+    try {
+      return (await api(`/sessions/${sessionId}/answers`, { method: "POST", body: form })).step;
+    } catch (error) {
+      $("status").textContent = `${error.message} Your answer is safe.`;
+      $("retry").hidden = false;
+      await new Promise((resolve) => { $("retry").onclick = resolve; });
+      $("retry").hidden = true;
+      $("status").textContent = "Sending";
+    }
+  }
+}
+
+async function runExam(step) {
+  inProgress = true;
+  $("nav").hidden = true;
+  show("exam");
+  while (step.kind !== "end") {
+    $("part-label").textContent = PART_NAMES[step.part];
+    if (step.kind !== "long_turn") $("card").hidden = true;
+    await speak(step.text, step.clip);
+    if (step.kind === "long_turn") {
+      await prepare(step);
+      await speak(step.start_text, step.start_clip);
+    }
+    let answer;
+    while (!(answer = await record(step))) await speak(step.text, step.clip);
+    step = await send(step, answer);
+  }
+  $("part-label").textContent = "";
+  await speak(step.text, step.clip);
+  inProgress = false;
+  closeDevices();
+  location.hash = `report=${sessionId}`;
+}
+
+const goHome = () => { location.hash = ""; };
+
+/* Report */
+
+function section(title, ...children) {
+  const node = el("section");
+  node.append(el("h2", title), ...children);
+  return node;
+}
+function list(items) {
+  const node = el("ul");
+  node.append(...items.map((item) => el("li", item)));
+  return node;
+}
+function button(label, className, onClick) {
+  const node = el("button", label, className);
+  node.onclick = onClick;
+  return node;
+}
+
+function renderReport(id, r, mine) {
+  const page = $("report");
+  const score = el("div", null, "score");
+  const overall = el("div", null, "overall");
+  overall.append(el("span", "Estimated overall band"), el("b", r.overall == null ? "–" : r.overall.toFixed(1)),
+    el("span", r.overall == null ? "Needs all four criteria" : r.mode === "short" ? "From a short practice test" : "From a full test"));
+  const bars = el("div");
+  for (const c of r.criteria) {
+    const bar = el("div", null, "bar"), track = el("div", null, "track"), fill = el("div");
+    fill.style.width = `${(c.band ?? 0) / 9 * 100}%`;
+    track.append(fill);
+    bar.append(el("span", c.name), el("b", c.band ?? "Not graded"), track);
+    bars.append(bar);
+  }
+  score.append(overall, bars);
+
+  const criteria = el("div", null, "criteria");
+  for (const c of r.criteria.filter((c) => c.band != null)) {
+    const block = el("div");
+    block.append(el("h3", `${c.name}: ${c.band}`), el("p", c.evidence), el("p", `To reach the next band: ${c.next_band_advice}`));
+    criteria.append(block);
+  }
+  const mistakes = r.mistakes.map((m) => {
+    const block = el("div", null, "mistake"), before = el("p"), after = el("p");
+    before.append("You said: ", el("del", m.quote));
+    after.append("Better: ", el("ins", m.correction));
+    block.append(before, after, el("p", m.explanation));
+    return block;
+  });
+  const f = r.fluency;
+  const speech = [
+    `You spoke ${f.words} words, about ${f.words_per_minute} words per minute.`,
+    `You paused for one second or longer ${f.long_pauses} times. The longest pause was ${f.longest_pause_seconds} seconds.`,
+  ];
+  if (r.pronunciation?.weak_words.length) {
+    speech.push(`Words to practise saying: ${r.pronunciation.weak_words.slice(0, 12).map((w) => w.word).join(", ")}.`);
+  }
+  const answers = r.transcript.map((a) => {
+    const block = el("div", null, "answer"), audio = el("audio");
+    audio.controls = true;
+    audio.preload = "none";
+    audio.src = `/api/sessions/${id}/audio/${a.seq}`;
+    block.append(el("strong", a.question), el("p", a.answer || "No speech was recognised."), audio);
+    return block;
+  });
+  const actions = el("div", null, "actions");
+  if (mine) actions.append(
+    button("Take another test", "", goHome),
+    button("Delete this test and its recordings", "quiet", async () => {
+      if (!confirm("Delete this report and all its recordings? This cannot be undone.")) return;
+      try { await api(`/sessions/${id}`, { method: "DELETE" }); } catch (error) { alert(error.message); return; }
+      location.hash = "history";
+    }));
+
+  page.replaceChildren(el("h1", "Your speaking report"), score);
+  if (r.note) page.append(el("p", r.note, "note"));
+  page.append(
+    section("Examiner’s summary", el("p", r.summary)),
+    section("What you did well", list(r.strengths)),
+    section("Your four criteria", criteria),
+    section("Mistakes to fix", ...(mistakes.length ? mistakes : [el("p", "No clear mistakes were found.")])),
+    section("Your study plan", list(r.study_plan)),
+    section("How you spoke", list(speech)),
+    section("Your answers", ...answers),
+    el("p", "These bands are estimates from an AI examiner. They are not official IELTS results, and this service is not connected with IELTS.", "note"),
+    actions);
+}
+
+async function openReport(id) {
+  const page = $("report");
+  show("report");
+  page.replaceChildren(el("h1", "Reviewing your test"), el("p", "The examiner is listening to your answers and deciding each band. This can take a few minutes. You can keep this page open or come back to this address later."));
+  while (location.hash === `#report=${id}`) {
+    let result;
+    try {
+      result = await api(`/sessions/${id}/report`);
+    } catch (error) {
+      page.replaceChildren(el("h1", "Report unavailable"), el("p", error.message), button("Try again", "", () => openReport(id)));
+      return;
+    }
+    if (result.status === "done") return renderReport(id, result.report, result.mine);
+    if (result.status === "failed") {
+      page.replaceChildren(el("h1", "Your test could not be graded"), el("p", result.error), button("Grade again", "", async () => {
+        try { await api(`/sessions/${id}/regrade`, { method: "POST" }); } catch (error) { alert(error.message); return; }
+        openReport(id);
+      }));
+      return;
+    }
+    if (result.status === "active") {
+      page.replaceChildren(el("h1", "This test was not finished"), el("p", "Only finished tests are graded."), button("Take a new test", "", goHome));
+      return;
+    }
+    await sleep(3000);
+  }
+}
+
+/* Start */
+
+$("check").onclick = async () => {
+  $("start-error").textContent = "";
+  $("check").disabled = true;
+  try {
+    await openDevices();
+    onSamples = (samples) => { $("meter").value = Math.min(1, loudness(samples) * 3); };
+    $("check").hidden = true;
+    $("begin").hidden = false;
+  } catch (error) {
+    $("check").disabled = false;
+    $("start-error").textContent = error.name === "NotAllowedError"
+      ? "Microphone access is blocked. Allow it in your browser’s address bar, then try again."
+      : `Your microphone could not be started: ${error.message}`;
+  }
+};
+$("begin").onclick = async () => {
+  $("start-error").textContent = "";
+  if (!$("consent").checked) {
+    $("start-error").textContent = "Please agree to the recording before you start.";
+    return;
+  }
+  $("begin").disabled = true;
+  try {
+    const mode = document.querySelector("input[name=mode]:checked").value;
+    const session = await api("/sessions", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode, consent: true }),
+    });
+    sessionId = session.id;
+    onSamples = () => {};
+    await runExam(session.step);
+  } catch (error) {
+    inProgress = false;
+    $("nav").hidden = false;
+    show("start");
+    $("begin").disabled = false;
+    $("start-error").textContent = error.message;
+  }
+};
+window.addEventListener("beforeunload", (event) => { if (inProgress) event.preventDefault(); });
+
+/* Accounts */
+
+let signingUp = true;
+function showAuthForm() {
+  $("auth-title").textContent = signingUp ? "Create your account" : "Log in";
+  $("auth-submit").textContent = signingUp ? "Create account" : "Log in";
+  $("auth-switch").textContent = signingUp ? "I already have an account" : "Create a new account";
+  $("name-row").hidden = !signingUp;
+  $("auth-password").autocomplete = signingUp ? "new-password" : "current-password";
+  $("auth-error").textContent = "";
+}
+$("auth-switch").onclick = () => { signingUp = !signingUp; showAuthForm(); };
+$("auth-form").onsubmit = async (event) => {
+  event.preventDefault();
+  $("auth-error").textContent = "";
+  $("auth-submit").disabled = true;
+  try {
+    await sendJson(signingUp ? "/signup" : "/login", "POST", {
+      email: $("auth-email").value, password: $("auth-password").value, ...(signingUp && { name: $("auth-name").value }),
+    });
+    $("auth-password").value = "";
+    await route();
+  } catch (error) {
+    $("auth-error").textContent = error.message;
+  }
+  $("auth-submit").disabled = false;
+};
+function sendJson(path, method, body) {
+  return api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+}
+
+/* Tests, school and account pages */
+
+const SHORT_NAMES = { fluency_coherence: "Fluency", lexical_resource: "Vocabulary", grammatical_range_accuracy: "Grammar", pronunciation: "Pronunciation" };
+const STATUS = { scoring: "Being graded", failed: "Not graded" };
+
+function testTable(tests) {
+  if (!tests.length) return el("p", "No tests yet.");
+  const wrap = el("div", null, "table"), table = el("table"), head = el("tr");
+  head.append(...["Date", "Type", "Overall", ...Object.values(SHORT_NAMES), ""].map((h) => el("th", h)));
+  table.append(head);
+  for (const t of tests) {
+    const row = el("tr"), link = el("a", t.status === "done" ? "Open report" : STATUS[t.status]), last = el("td");
+    link.href = `#report=${t.id}`;
+    last.append(link);
+    row.append(el("td", new Date(t.created * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })),
+      el("td", t.mode === "full" ? "Full" : "Short"), el("td", t.overall == null ? "–" : t.overall.toFixed(1)),
+      ...Object.keys(SHORT_NAMES).map((k) => el("td", t.bands[k] ?? "–")), last);
+    table.append(row);
+  }
+  wrap.append(table);
+  return wrap;
+}
+
+async function historyPage() {
+  return [el("h1", "My tests"), testTable(await api("/sessions"))];
+}
+
+async function schoolPage() {
+  const students = await api("/school/students");
+  return [el("h1", me.school), el("p", "Students join with this code, on their Account page:"), el("p", me.join_code, "code"),
+    el("p", `Tests left for the school: ${me.school_tests_left}`),
+    ...students.map((s) => section(`${s.name} (${s.email})`, testTable(s.tests))),
+    ...(students.length ? [] : [el("p", "No students have joined yet.")])];
+}
+
+function act(label, className, action) {
+  return button(label, className, async () => {
+    try { await action(); } catch (error) { alert(error.message); return; }
+    await route();
+  });
+}
+
+async function accountPage() {
+  const nodes = [el("h1", me.name), el("p", me.email), el("p", `Tests left: ${me.tests_available}`)];
+  if (me.role === "student" && me.school) {
+    nodes.push(section("Your school", el("p", `You are a student at ${me.school}. Its teachers can see your graded tests and listen to your recordings.`),
+      act("Leave this school", "quiet", () => api("/school", { method: "DELETE" }))));
+  } else if (me.role === "student") {
+    const label = el("label", "School code"), input = el("input"), row = el("div", null, "inline");
+    input.id = "school-code";
+    label.append(input);
+    row.append(label, act("Join school", "", () => sendJson("/school", "PUT", { code: input.value })));
+    nodes.push(section("Join your school", el("p", "If you join, teachers at the school can see all your graded tests and listen to your recordings."), row));
+  }
+  const actions = el("div", null, "actions");
+  actions.append(act("Log out", "", async () => { await api("/logout", { method: "POST" }); location.hash = ""; }),
+    act("Delete my account", "quiet", async () => {
+      if (!confirm("Delete your account, all your reports and all your recordings? This cannot be undone.")) return;
+      await api("/me", { method: "DELETE" });
+      location.hash = "";
+    }));
+  return [...nodes, actions];
+}
+
+const PAGES = { "#history": historyPage, "#school": schoolPage, "#account": accountPage };
+
+async function route() {
+  if (inProgress) return;
+  try {
+    me = await api("/me");
+  } catch (error) {
+    me = null;
+    $("nav").hidden = true;
+    showAuthForm();
+    show("auth");
+    return;
+  }
+  $("nav").hidden = false;
+  $("school-link").hidden = me.role !== "teacher";
+  const report = location.hash.match(/^#report=([\w-]+)$/);
+  if (report) return openReport(report[1]);
+  const page = PAGES[location.hash];
+  if (page) {
+    const wanted = location.hash;
+    let nodes;
+    try { nodes = await page(); } catch (error) { nodes = [el("h1", "This page could not be opened"), el("p", error.message)]; }
+    if (location.hash !== wanted) return;
+    $("page").replaceChildren(...nodes);
+    show("page");
+    return;
+  }
+  $("tests-left").textContent = me.tests_available
+    ? `Tests left: ${me.tests_available}`
+    : "You have no tests left. If your school uses SpeakingMock, join it on your Account page.";
+  $("check").disabled = me.tests_available < 1;
+  $("check").hidden = Boolean(stream);
+  $("begin").hidden = !stream;
+  $("begin").disabled = me.tests_available < 1;
+  show("start");
+}
+window.addEventListener("hashchange", route);
+route();
+if (!(window.SpeechRecognition || window.webkitSpeechRecognition)) {
+  $("start-error").textContent = "Please use Google Chrome on a laptop. This browser does not support live speech recognition.";
+}
+api("/config").then((c) => { $("pron-note").hidden = c.pronunciation; setUpIdle(c.idle_clip); }).catch(() => {});

@@ -1,0 +1,130 @@
+"""Turns a finished exam into a report."""
+
+import asyncio
+import logging
+import math
+import re
+
+from . import config, llm, speech, storage
+
+log = logging.getLogger(__name__)
+
+MIN_WORDS = 60
+CRITERIA = {
+    "fluency_coherence": "Fluency and Coherence",
+    "lexical_resource": "Lexical Resource",
+    "grammatical_range_accuracy": "Grammatical Range and Accuracy",
+    "pronunciation": "Pronunciation",
+}
+_azure_slots = asyncio.Semaphore(4)
+_running: set[asyncio.Task] = set()
+
+
+def overall_band(bands: list[int]) -> float:
+    """Equal-weight average, rounded down to a half band.
+
+    IELTS publishes the equal weighting but not how the Speaking average is rounded. Rounding down is
+    the cautious choice; revisit it when calibrating against real examiners.
+    """
+    return math.floor(sum(bands) / len(bands) * 2) / 2
+
+
+def _normalise(text: str) -> str:
+    return " ".join(re.findall(r"[\w']+", text.lower().replace("’", "'")))
+
+
+def verified_mistakes(mistakes: list[llm.Mistake], answers: list[dict]) -> list[dict]:
+    """Keep only mistakes whose quote really appears in an answer."""
+    spoken = [f" {_normalise(a['text'])} " for a in answers]
+    kept = []
+    for mistake in mistakes:
+        quote = _normalise(mistake.quote)
+        if quote and any(f" {quote} " in text for text in spoken):
+            kept.append(mistake.model_dump())
+        else:
+            log.warning("Dropped a mistake whose quote is not in the transcript")
+    return kept
+
+
+async def _azure(func, path):
+    async with _azure_slots:
+        return await asyncio.to_thread(func, path)
+
+
+async def _add_speech_evidence(sid: str, answers: list[dict]) -> tuple[dict | None, str | None]:
+    """Set `text` and `metrics` on each answer. Returns the pronunciation summary and a note if it is missing."""
+    for a in answers:
+        samples = speech.read_wav(storage.audio_path(sid, a["seq"]).read_bytes())
+        a["metrics"] = await asyncio.to_thread(speech.pause_metrics, samples)
+        a["text"] = a["transcript"]
+    if not config.azure_configured():
+        return None, "Pronunciation was not graded because speech analysis is not set up on this server."
+    voiced = [a for a in answers if a["metrics"]["speaking_span"] > 0]
+    paths = [storage.audio_path(sid, a["seq"]) for a in voiced]
+    try:
+        texts, phrases = await asyncio.gather(
+            asyncio.gather(*(_azure(speech.transcribe, p) for p in paths)),
+            asyncio.gather(*(_azure(speech.assess_pronunciation, p) for p in paths)),
+        )
+    except Exception:
+        log.exception("Azure Speech failed for session %s", sid)
+        return None, "Pronunciation was not graded because speech analysis failed."
+    for a, text in zip(voiced, texts):
+        a["text"] = text or a["transcript"]
+    summary = speech.pronunciation_summary([p for group in phrases for p in group])
+    return summary, None if summary else "Pronunciation was not graded because no clear speech was found."
+
+
+async def build_report(sid: str, mode: str) -> dict:
+    # The name check is not graded, as in the real test.
+    answers = [a for a in storage.get_answers(sid) if a["kind"] != "intro"]
+    pronunciation, note = await _add_speech_evidence(sid, answers)
+    fluency = speech.fluency_summary(answers)
+    if fluency["words"] < MIN_WORDS:
+        raise llm.GradingError(
+            f"There was not enough speech to grade: {fluency['words']} words were recognised, and at least "
+            f"{MIN_WORDS} are needed. Please check your microphone and take the test again.")
+    result = await llm.grade(answers, fluency, pronunciation, mode)
+    criteria = []
+    for key, name in CRITERIA.items():
+        item = getattr(result, key, None)
+        criteria.append({"key": key, "name": name, **(item.model_dump() if item else {"band": None})})
+    bands = [c["band"] for c in criteria if c["band"] is not None]
+    return {
+        "mode": mode,
+        "overall": overall_band(bands) if len(bands) == len(CRITERIA) else None,
+        "note": note,
+        "criteria": criteria,
+        "summary": result.examiner_summary,
+        "strengths": result.strengths,
+        "mistakes": verified_mistakes(result.mistakes, answers),
+        "study_plan": result.study_plan,
+        "fluency": fluency,
+        "pronunciation": pronunciation,
+        "transcript": [{"seq": a["seq"], "part": a["part"], "question": a["question"], "answer": a["text"]}
+                       for a in answers],
+    }
+
+
+async def _run(sid: str, mode: str) -> None:
+    try:
+        report = await build_report(sid, mode)
+    except llm.GradingError as e:
+        storage.finish_scoring(sid, None, str(e))
+    except Exception:
+        log.exception("Grading failed for session %s", sid)
+        storage.finish_scoring(sid, None, "Something went wrong while grading. Your recording is saved, so you can "
+                                          "try again.")
+    else:
+        storage.finish_scoring(sid, report)
+
+
+def start(sid: str, mode: str) -> str:
+    """Begin grading in the background. Returns "ok", "busy" or "no_tests"."""
+    outcome = storage.begin_scoring(sid)
+    if outcome != "ok":
+        return outcome
+    task = asyncio.create_task(_run(sid, mode))
+    _running.add(task)  # asyncio only keeps weak references to tasks
+    task.add_done_callback(_running.discard)
+    return "ok"

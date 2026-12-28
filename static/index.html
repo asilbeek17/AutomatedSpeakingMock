@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpeakingMock</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <strong>SpeakingMock</strong><span id="part-label"></span>
+  <nav id="nav" hidden>
+    <a href="#">New test</a><a href="#history">My tests</a><a href="#school" id="school-link" hidden>My school</a><a href="#account">Account</a>
+  </nav>
+</header>
+
+<main id="auth" class="screen" hidden>
+  <section class="intro">
+    <h1>Practise the speaking test with an AI examiner</h1>
+    <p>Answer spoken questions in three parts, just as in the real interview. Get an estimated band for each criterion, your mistakes with corrections, and a study plan.</p>
+    <p><strong>Your first 3 tests are free.</strong></p>
+  </section>
+  <form id="auth-form" class="setup">
+    <h2 id="auth-title">Create your account</h2>
+    <label id="name-row">Name<input id="auth-name" autocomplete="name" maxlength="100"></label>
+    <label>Email<input id="auth-email" type="email" autocomplete="email" required></label>
+    <label>Password<input id="auth-password" type="password" autocomplete="new-password" minlength="8" required></label>
+    <p id="auth-error" class="error" role="alert"></p>
+    <button id="auth-submit">Create account</button>
+    <button id="auth-switch" type="button" class="quiet">I already have an account</button>
+  </form>
+</main>
+
+
+<main id="start" class="screen" hidden>
+  <section class="intro">
+    <h1>Practise the speaking test with an AI examiner</h1>
+    <p>You will answer spoken questions in three parts, just as in the real interview. Afterwards you get an estimated band for each criterion, your mistakes with corrections, and a study plan.</p>
+    <ul>
+      <li>Find a quiet room and use headphones if you can.</li>
+      <li>Your answer ends when you stop talking, or when you press “I’ve finished”.</li>
+      <li>Your voice is recorded for grading. Your camera is shown only to you and is never recorded.</li>
+    </ul>
+    <p id="pron-note" class="note" hidden>Speech analysis is not set up on this server, so this test will not include a pronunciation band or an overall band.</p>
+  </section>
+  <section class="setup">
+    <p id="tests-left"></p>
+    <div class="preview"><video id="preview" autoplay muted playsinline></video><span id="preview-text">Your camera preview appears here</span></div>
+    <label class="meter-label" for="meter">Microphone level</label>
+    <meter id="meter" min="0" max="1" value="0"></meter>
+    <fieldset>
+      <legend>Test length</legend>
+      <label><input type="radio" name="mode" value="full" checked> Full test, 11 to 14 minutes</label>
+      <label><input type="radio" name="mode" value="short"> Short practice, about 6 minutes, less reliable bands</label>
+    </fieldset>
+    <label class="consent"><input type="checkbox" id="consent"> I agree to my voice being recorded and sent to speech and AI services for grading. If I am under 18, my parent or guardian agrees too.</label>
+    <button id="check">Turn on camera and microphone</button>
+    <button id="begin" hidden>Start the test</button>
+    <p id="start-error" class="error" role="alert"></p>
+  </section>
+</main>
+
+<main id="exam" class="screen" hidden>
+  <div class="tiles">
+    <div class="tile examiner" id="examiner"><video id="clip" playsinline hidden></video><video id="idle" loop muted playsinline hidden></video><div class="voice"><i></i><i></i><i></i><i></i><i></i></div><span class="name">AI examiner</span></div>
+    <div class="tile"><video id="self" autoplay muted playsinline></video><span class="name">You</span></div>
+  </div>
+  <div id="card" class="card" hidden>
+    <div><h2 id="card-topic"></h2><p>You should say:</p><ul id="card-points"></ul><p id="card-final"></p></div>
+    <textarea id="notes" aria-label="Your notes" placeholder="Make notes here"></textarea>
+  </div>
+  <p id="caption" role="status"></p>
+  <div class="controls">
+    <p id="status" role="status"></p>
+    <span id="timer"></span>
+    <button id="repeat" class="quiet" hidden>Repeat the question</button>
+    <button id="finish" hidden>I’ve finished</button>
+    <button id="retry" hidden>Send again</button>
+  </div>
+</main>
+
+<main id="report" class="screen" hidden></main>
+<main id="page" class="screen" hidden></main>
+<script src="app.js"></script>
+</body>
+</html>
