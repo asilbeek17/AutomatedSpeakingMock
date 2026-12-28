@@ -5,7 +5,8 @@
   --repeat 3                                  grade each sample 3 times to measure consistency
 
 This calls Claude and costs money. File format: see evals/synthetic.json. `expected` holds the examiner's band for each
-criterion, and `fluency` and the optional `pronunciation` hold the measurements the app stores in a report.
+criterion, or just `overall`, which is compared with the average of ours. `fluency` and the optional `pronunciation` hold
+the measurements the app stores in a report.
 """
 
 import argparse
@@ -16,7 +17,8 @@ from pathlib import Path
 
 from app import llm
 
-SHORT = {"fluency_coherence": "FC", "lexical_resource": "LR", "grammatical_range_accuracy": "GRA", "pronunciation": "P"}
+SHORT = {"fluency_coherence": "FC", "lexical_resource": "LR", "grammatical_range_accuracy": "GRA", "pronunciation": "P",
+         "overall": "average"}
 _slots = asyncio.Semaphore(4)
 
 
@@ -25,7 +27,8 @@ async def grade(sample: dict) -> dict:
     fluency = {"words": sum(len(a["text"].split()) for a in answers), **sample["fluency"]}
     async with _slots:
         result = await llm.grade(answers, fluency, sample.get("pronunciation"), "full")
-    return {k: getattr(result, k).band for k in SHORT if hasattr(result, k)} | {"_full": result.model_dump()}
+    bands = {k: getattr(result, k).band for k in SHORT if hasattr(result, k)}
+    return bands | {"overall": round(statistics.mean(bands.values()), 2), "_full": result.model_dump()}
 
 
 async def main() -> None:
