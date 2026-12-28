@@ -1,5 +1,6 @@
 import asyncio
 import io
+import json
 import math
 import random
 import struct
@@ -7,6 +8,7 @@ import time
 import wave
 from datetime import date
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -44,6 +46,7 @@ SPEECH = "She go to school every day because it is near and I like it very much.
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "AZURE_KEY", "")
+    monkeypatch.setattr(config, "LOCAL_MODEL", "")
     monkeypatch.setattr(config, "MEDIA_DIR", tmp_path / "media")
     monkeypatch.setattr(server, "_attempts", {})
 
@@ -220,6 +223,7 @@ def test_overall_band(bands, expected):
 
 
 def test_grading_without_claude_credentials_explains_itself(monkeypatch):
+    monkeypatch.setattr(config, "LOCAL_MODEL", "")
     class NoCredentials:
         def __getattr__(self, name):
             raise TypeError("Could not resolve authentication method.")
@@ -434,3 +438,43 @@ def test_older_database_gets_the_birth_date_column(tmp_path, monkeypatch):
     storage.init_schema()
     storage.init_schema()
     assert accounts.sign_up("a@example.com", "A", date(1990, 1, 1), "12345678")
+
+
+def local_model(monkeypatch, *replies):
+    """Stand in for Ollama. Each reply is an answer text, or an exception to raise."""
+    sent, replies = [], list(replies)
+
+    def handle(request):
+        sent.append(json.loads(request.content))
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        text, reason = reply if isinstance(reply, tuple) else (reply, "stop")
+        return httpx.Response(200, json={"message": {"content": text}, "done_reason": reason})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(config, "LOCAL_MODEL", "some-model")
+    monkeypatch.setattr(llm.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handle)))
+    monkeypatch.setattr(llm, "_client", lambda: pytest.fail("Claude must not be called"))
+    return sent
+
+
+def test_local_model_grades_and_retries_bad_output(monkeypatch):
+    sent = local_model(monkeypatch, ("{", "length"), "not json", json.dumps(ASSESSMENT))
+    with pytest.raises(llm.GradingError, match="usable"):
+        asyncio.run(llm.grade([], {}, None, "full"))
+    assert asyncio.run(llm.grade([], {}, None, "full")).lexical_resource.band == 6
+    assert len(sent) == 3 and "format" in sent[0]
+
+
+def test_local_model_switched_off(monkeypatch):
+    local_model(monkeypatch, httpx.ConnectError("x"), httpx.ConnectError("x"))
+    with pytest.raises(llm.GradingError, match="not running"):
+        asyncio.run(llm.grade([], {}, None, "full"))
+    assert asyncio.run(llm.next_question(3, "t", [], "Scripted?")) == "Scripted?"
+
+
+def test_local_model_writes_follow_ups(monkeypatch):
+    local_model(monkeypatch, "Okay. Why is that?", "x" * 400)
+    assert asyncio.run(llm.next_question(1, "t", [], "Scripted?")) == "Okay. Why is that?"
+    assert asyncio.run(llm.next_question(1, "t", [], "Scripted?")) == "Scripted?"

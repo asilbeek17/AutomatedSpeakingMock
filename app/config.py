@@ -14,9 +14,14 @@ MEDIA_DIR = Path(os.getenv("SPEAKINGMOCK_MEDIA_DIR", ROOT / "media" / "examiner"
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "") == "1"
 
 CLAUDE_MODEL = "claude-opus-5-6"
+# A free model run by Ollama. When this is set, Claude is not used and answers are not sent to Anthropic.
+LOCAL_MODEL = os.getenv("LOCAL_MODEL", "").strip()
+OLLAMA_URL = os.getenv("OLLAMA_URL", "").strip() or "http://127.0.0.1:11434"
 
 AZURE_KEY = os.getenv("AZURE_SPEECH_KEY", "").strip()
 AZURE_REGION = os.getenv("AZURE_SPEECH_REGION", "").strip()
+# The free tier (F0) allows only one request at a time. Raise this on a paid tier to grade faster.
+AZURE_PARALLEL = int(os.getenv("AZURE_SPEECH_PARALLEL", "").strip() or 1)
 AZURE_LOCALE = os.getenv("AZURE_SPEECH_LOCALE", "").strip() or "en-US"
 
 # 16 kHz, 16-bit mono is 32 kB/s, so this allows about four minutes.

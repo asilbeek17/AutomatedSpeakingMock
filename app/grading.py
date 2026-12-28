@@ -16,7 +16,7 @@ CRITERIA = {
     "grammatical_range_accuracy": "Grammatical Range and Accuracy",
     "pronunciation": "Pronunciation",
 }
-_azure_slots = asyncio.Semaphore(4)
+_azure_slots = asyncio.Semaphore(config.AZURE_PARALLEL)
 _running: set[asyncio.Task] = set()
 
 

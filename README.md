@@ -14,13 +14,20 @@ ant auth login            # or set ANTHROPIC_API_KEY, ant CLI: https://platform.
 
 Open http://localhost:8000 in Google Chrome. Run the tests with `.venv/bin/python -m pytest`.
 
+### Free local model
+
+To run without paying for Claude, install [Ollama](https://ollama.com), download a model and put its name in `.env` as
+`LOCAL_MODEL`. It then writes the follow-up questions and does the grading, and answers are not sent to Anthropic. Audio
+still goes to Azure if its key is set. Tests are graded one at a time. Check the model's bands (see below) before
+students rely on them.
+
 ## How it works
 
 | File | Job |
 |---|---|
 | `app/exam.py` | Exam order and timing |
 | `app/questions.py` | Original question bank |
-| `app/llm.py`, `app/rubric.py` | Follow-up questions, grading and spoken feedback with Claude |
+| `app/llm.py`, `app/rubric.py` | Follow-up questions, grading and spoken feedback with Claude or a local model |
 | `app/speech.py` | Pauses, and transcript and pronunciation from Azure Speech |
 | `app/grading.py` | Builds the report |
 | `app/accounts.py` | Users, logins, schools and test allowances |
@@ -62,7 +69,7 @@ every student, so it always uses the computer voice until a cloned voice is adde
 
 `.venv/bin/python -m evals.run --repeat 3` grades the samples in `evals/synthetic.json`, which only checks that the grader
 is sensible and consistent. To measure accuracy, make a file in the same format from tests graded by qualified examiners.
-This calls Claude and costs money.
+This calls Claude and costs money, unless `LOCAL_MODEL` is set.
 
 ## Before real students use it
 

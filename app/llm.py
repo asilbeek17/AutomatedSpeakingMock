@@ -1,4 +1,4 @@
-"""Claude calls: questions that react to the candidate, and grading."""
+"""Calls to Claude, or to a free local model: questions that react to the candidate, and grading."""
 
 import asyncio
 import json
@@ -7,6 +7,7 @@ from functools import lru_cache
 from typing import Literal
 
 import anthropic
+import httpx
 from pydantic import BaseModel, ValidationError
 
 from . import config
@@ -64,6 +65,40 @@ def _client() -> anthropic.AsyncAnthropic:
     return anthropic.AsyncAnthropic()
 
 
+async def _ask_local(system: str, prompt: str, max_tokens: int, timeout: float, schema: dict | None = None) -> str:
+    """One request to the local model. Raises httpx.HTTPError, or ValueError if the answer was cut off."""
+    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+        response = await client.post(f"{config.OLLAMA_URL}/api/chat", json={
+            "model": config.LOCAL_MODEL, "stream": False, "think": False, "keep_alive": "30m",
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+            "options": {"num_ctx": 16384, "num_predict": max_tokens, "temperature": 0.2 if schema else 0.7},
+            **({"format": schema} if schema else {}),
+        })
+        response.raise_for_status()
+    body = response.json()
+    if body.get("done_reason") != "stop":
+        raise ValueError(f"the local model stopped with {body.get('done_reason')}")
+    return body["message"]["content"].strip()
+
+
+_local_grading = asyncio.Semaphore(1)  # the computer grades one test at a time, and the others wait their turn
+
+
+async def _grade_local(prompt: str, output: type["LanguageAssessment"]) -> "LanguageAssessment":
+    for attempt in range(2):
+        try:
+            async with _local_grading:
+                text = await _ask_local(GRADING_SYSTEM, prompt, 6000, 900, output.model_json_schema())
+            return output.model_validate_json(text)
+        except ValueError as e:  # includes Pydantic's ValidationError
+            log.warning("Local grading attempt %d gave no usable result: %s", attempt + 1, type(e).__name__)
+        except httpx.HTTPError as e:
+            log.error("Local model failed: %s: %s", type(e).__name__, e)
+            raise GradingError("The grading model on this server is not running. Your recording is saved, so you can "
+                               "try again later.") from e
+    raise GradingError("Grading did not produce a usable result. Please try again.")
+
+
 QUESTION_SYSTEM = """You are the examiner in an English speaking mock test: friendly, relaxed and really listening. \
 Write the one thing you say next.
 
@@ -90,13 +125,17 @@ async def next_question(part: int, theme: str, history: list[dict], scripted: st
     turns = [{"examiner": a["question"], "candidate": a["transcript"]} for a in history]
     prompt = (f"Theme: {theme}\n\nConversation so far:\n{json.dumps(turns, ensure_ascii=False, indent=1)}\n\n"
               f"A prepared question you may use or adapt: {scripted}")
+    system = QUESTION_SYSTEM.format(part=QUESTION_PARTS[part])
     try:
+        if config.LOCAL_MODEL:
+            text = await _ask_local(system, prompt, 100, QUESTION_TIMEOUT_SECONDS)
+            return text if text and len(text) <= 300 else scripted
         async with asyncio.timeout(QUESTION_TIMEOUT_SECONDS):
             response = await _client().beta.messages.create(
                 model=config.CLAUDE_MODEL,
                 max_tokens=2000,
                 output_config={"effort": "low"},
-                system=QUESTION_SYSTEM.format(part=QUESTION_PARTS[part]),
+                system=system,
                 messages=[{"role": "user", "content": prompt}],
                 **FALLBACK,
             )
@@ -176,13 +215,16 @@ async def grade(answers: list[dict], fluency: dict, pronunciation: dict | None, 
                    "in that language, naturally, as a teacher there would speak. Keep in English only `quote`, `correction`, "
                    "and the English words and phrases you quote or recommend.")
 
+    output = FullAssessment if pronunciation else LanguageAssessment
+    if config.LOCAL_MODEL:
+        return await _grade_local(prompt, output)
     for attempt in range(2):
         try:
             response = await _client().beta.messages.parse(
                 model=config.CLAUDE_MODEL,
                 max_tokens=20000,
                 output_config={"effort": "high"},
-                output_format=FullAssessment if pronunciation else LanguageAssessment,
+                output_format=output,
                 system=GRADING_SYSTEM,
                 messages=[{"role": "user", "content": prompt}],
                 **FALLBACK,
