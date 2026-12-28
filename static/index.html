@@ -65,6 +65,14 @@
     <label>Language of your feedback<select id="language"><option value="en">English</option><option value="uz">O‘zbekcha</option><option value="ru">Русский</option></select></label>
     <label class="consent"><input type="checkbox" id="consent"> I agree to my voice being recorded and sent to speech and AI services for grading.</label>
     <button id="check">Turn on camera and microphone</button>
+    <div id="soundcheck" class="soundcheck" hidden>
+      <h2>Check your microphone</h2>
+      <p>Press the button and read this aloud in your normal voice:</p>
+      <blockquote>Today I would like to talk about my family, my best friend and the place where I live. In my free time, I usually listen to music, go for a walk or watch something with my brothers and sisters.</blockquote>
+      <button id="sound-start" type="button">Read it aloud now</button>
+      <p id="sound-result" role="status"></p>
+      <audio id="sound-play" controls hidden></audio>
+    </div>
     <button id="begin" hidden>Start the test</button>
     <p id="start-error" class="error" role="alert"></p>
   </section>
@@ -91,6 +99,7 @@
 
 <main id="report" class="screen" hidden></main>
 <main id="page" class="screen" hidden></main>
+<script src="soundcheck.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -93,3 +93,7 @@ table { width: 100%; border-collapse: collapse; }
 th, td { padding: 10px 14px 10px 0; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
 .inline { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; max-width: 520px; }
 .code { font-size: 28px; font-weight: 700; letter-spacing: .08em; }
+.soundcheck { border: 1px solid var(--line); border-radius: 6px; padding: 4px 16px 16px; margin: 16px 0; }
+.soundcheck blockquote { margin: 0 0 14px; padding-left: 14px; border-left: 4px solid var(--green); }
+.soundcheck audio { width: 100%; }
+.good { color: var(--green); font-weight: 700; }

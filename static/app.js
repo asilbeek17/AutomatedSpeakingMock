@@ -512,14 +512,61 @@ async function openReport(id) {
 
 /* Start */
 
+const showLevel = (samples) => { $("meter").value = Math.min(1, loudness(samples) * 3); };
+
+const SOUND_ADVICE = {
+  short: "We heard very little speech. Please read the whole text aloud.",
+  quiet: "We can hardly hear you. Move closer to the microphone, speak up, or choose another microphone in your browser’s settings.",
+  loud: "Your voice is too loud for the microphone and sounds distorted. Move a little further away.",
+  noisy: "There is a lot of background noise. Find a quieter place, or use a headset.",
+  dropouts: "Your sound is cutting in and out, so your pronunciation could not be graded. Use a headset or sit closer, and turn off noise removal such as Voice Isolation. On a Mac, look under Mic Mode in the menu bar.",
+};
+
+$("sound-start").onclick = async () => {
+  $("sound-start").disabled = true;
+  $("sound-play").hidden = true;
+  $("begin").hidden = true;
+  $("sound-result").className = "";
+  $("sound-result").textContent = "Listening. Please read the text aloud.";
+  const chunks = [];
+  await new Promise((resolve) => {
+    let seconds = 0, spoken = 0, silent = 0;
+    onSamples = (samples) => {
+      chunks.push(samples);
+      showLevel(samples);
+      const length = samples.length / RATE;
+      seconds += length;
+      if (loudness(samples) > 0.01) { spoken += length; silent = 0; } else silent += length;
+      if (seconds >= 15 || (spoken > 3 && silent > 2)) resolve();
+    };
+    setTimeout(resolve, 20000); // in case the microphone stops sending sound
+  });
+  onSamples = showLevel;
+  const samples = new Float32Array(chunks.reduce((n, c) => n + c.length, 0));
+  let at = 0;
+  for (const chunk of chunks) { samples.set(chunk, at); at += chunk.length; }
+  const { problem } = judgeSound(samples, RATE);
+  $("sound-result").className = problem ? "note" : "good";
+  $("sound-result").textContent = problem ? SOUND_ADVICE[problem] : "Your sound is clear. You are ready to start.";
+  URL.revokeObjectURL($("sound-play").src);
+  $("sound-play").src = URL.createObjectURL(encodeWav(chunks));
+  $("sound-play").hidden = false;
+  $("sound-start").textContent = "Check again";
+  $("sound-start").classList.add("quiet");
+  $("sound-start").disabled = false;
+  // A poor microphone is a warning, but without speech there is nothing to grade.
+  $("begin").hidden = problem === "quiet" || problem === "short";
+  $("begin").textContent = problem ? "Start anyway" : "Start the test";
+};
+
 $("check").onclick = async () => {
   $("start-error").textContent = "";
   $("check").disabled = true;
   try {
     await openDevices();
-    onSamples = (samples) => { $("meter").value = Math.min(1, loudness(samples) * 3); };
+    onSamples = showLevel;
     $("check").hidden = true;
-    $("begin").hidden = false;
+    $("soundcheck").hidden = false;
   } catch (error) {
     $("check").disabled = false;
     $("start-error").textContent = error.name === "NotAllowedError"
