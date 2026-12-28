@@ -3,8 +3,10 @@
 import argparse
 import csv
 import getpass
+import json
 import sys
 from datetime import date
+from pathlib import Path
 
 from app import accounts, clips, storage
 
@@ -30,6 +32,10 @@ def main() -> None:
     p.add_argument("email")
     p.add_argument("date", type=date.fromisoformat, help="YYYY-MM-DD")
     commands.add_parser("examiner-script", help="print every line the examiner must record, as CSV")
+    p = commands.add_parser("cut-take", help="cut one long voice take into a clip for each scripted line")
+    p.add_argument("audio", type=Path, help="16-bit mono WAV")
+    p.add_argument("timings", type=Path, help="JSON list of characters with start_time and end_time")
+    p.add_argument("out", type=Path, help="folder for the clips")
     args = parser.parse_args()
 
     storage.init_schema()
@@ -50,6 +56,10 @@ def main() -> None:
             out = csv.writer(sys.stdout)
             out.writerow(["file name", "recorded", "line"])
             out.writerows([name + ".mp4", "yes" if clips.url(line) else "no", line] for name, line in clips.script())
+        elif args.command == "cut-take":
+            found = clips.cut_take(args.audio, json.loads(args.timings.read_text(encoding="utf-8")), args.out)
+            left = [line for name, line in clips.script() if not any(args.out.glob(f"{name}.*"))]
+            print(f"Cut {len(found)} lines. {len(left)} of {len(clips.script())} lines have no clip in {args.out} yet.")
     except accounts.AccountError as e:
         sys.exit(str(e))
 

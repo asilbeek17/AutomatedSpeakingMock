@@ -84,11 +84,22 @@ async def _ask_local(system: str, prompt: str, max_tokens: int, timeout: float, 
 _local_grading = asyncio.Semaphore(1)  # the computer grades one test at a time, and the others wait their turn
 
 
+# Small models can go on listing mistakes until they run out of room, so the lists have a fixed limit.
+LOCAL_LIMITS = {"mistakes": 10, "strengths": 4, "study_plan": 5}
+
+
+def _local_schema(output: type["LanguageAssessment"]) -> dict:
+    schema = output.model_json_schema()
+    for name, limit in LOCAL_LIMITS.items():
+        schema["properties"][name]["maxItems"] = limit
+    return schema
+
+
 async def _grade_local(prompt: str, output: type["LanguageAssessment"]) -> "LanguageAssessment":
     for attempt in range(2):
         try:
             async with _local_grading:
-                text = await _ask_local(GRADING_SYSTEM, prompt, 6000, 900, output.model_json_schema())
+                text = await _ask_local(GRADING_SYSTEM, prompt, 6000, 900, _local_schema(output))
             return output.model_validate_json(text)
         except ValueError as e:  # includes Pydantic's ValidationError
             log.warning("Local grading attempt %d gave no usable result: %s", attempt + 1, type(e).__name__)

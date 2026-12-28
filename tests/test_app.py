@@ -465,6 +465,7 @@ def test_local_model_grades_and_retries_bad_output(monkeypatch):
         asyncio.run(llm.grade([], {}, None, "full"))
     assert asyncio.run(llm.grade([], {}, None, "full")).lexical_resource.band == 6
     assert len(sent) == 3 and "format" in sent[0]
+    assert sent[0]["format"]["properties"]["mistakes"]["maxItems"] == 10
 
 
 def test_local_model_switched_off(monkeypatch):
@@ -478,3 +479,21 @@ def test_local_model_writes_follow_ups(monkeypatch):
     local_model(monkeypatch, "Okay. Why is that?", "x" * 400)
     assert asyncio.run(llm.next_question(1, "t", [], "Scripted?")) == "Okay. Why is that?"
     assert asyncio.run(llm.next_question(1, "t", [], "Scripted?")) == "Scripted?"
+
+
+def test_a_long_take_is_cut_into_one_clip_per_line(tmp_path):
+    lines = [line for _, line in clips.script()[2:5]]
+    rate, characters, samples = 8000, [], []
+    for line in ["\n", *lines]:
+        for c in line + "\n\n":
+            start = len(samples) / rate
+            samples += [0 if c == "\n" else 5000] * (4000 if c == "\n" else 400)
+            characters.append({"text": c, "start_time": start, "end_time": len(samples) / rate})
+        characters[-3]["end_time"] -= 0.2  # real timings can end before the sound does
+    with wave.open(str(tmp_path / "take.wav"), "wb") as w:
+        w.setparams((1, 2, rate, 0, "NONE", ""))
+        w.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+    assert clips.cut_take(tmp_path / "take.wav", characters, tmp_path / "out") == lines
+    for line in lines:
+        with wave.open(str(tmp_path / "out" / f"{clips.key(line)}.wav")) as w:
+            assert w.getnframes() / rate == pytest.approx(len(line) * 0.05 + 0.24, abs=0.01)
