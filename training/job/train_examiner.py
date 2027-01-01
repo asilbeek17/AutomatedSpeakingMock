@@ -1,10 +1,10 @@
 """Kaggle job: teach Vidu S3 Avatar (compressed) the examiner's face with a LoRA, then make one exam line without and with it.
 TEST = True only checks that everything fits in the free 16 GB card, using 2 clips and a few steps."""
-import json, os, shutil, subprocess, sys, threading, time
+import json, os, shutil, signal, subprocess, sys, threading, time
 from pathlib import Path
 
-TEST = True
-EPOCHS, FRAMES = 20, 121
+TEST = False
+HOURS, FRAMES = 9, 121  # training stops after this long and uses the last saved version; Kaggle allows 12 hours in all
 CODE = "6bca5727541b64d80af11476bd028b6a172892a4"  # DiffSynth-Studio version this was written for
 WORK, OUT = Path("/kaggle/tmp/work"), Path("/kaggle/working")
 WORK.mkdir(parents=True, exist_ok=True)
@@ -25,6 +25,36 @@ def run(title, command, cwd=WORK / "DiffSynth-Studio"):
     print(f"=== {title}: {'ok' if code == 0 else 'FAILED'}, {time.time() - t:.0f} s, peak GPU {peak[0]} MiB, total {(time.time() - start) / 60:.0f} min", flush=True)
     return code == 0
 
+def train_for(title, seconds, command, folder, quiet=1500, every=20):
+    """Train until the time is up, and stop early if no step finishes for a long while. Returns the saved versions, oldest first."""
+    print(f"\n=== {title}", flush=True)
+    peak[0], began, log, told = 0, time.time(), folder / "loss.csv", 0
+    job = subprocess.Popen(command, shell=True, cwd=WORK / "DiffSynth-Studio", start_new_session=True)
+    while job.poll() is None:
+        time.sleep(every)
+        now = time.time()
+        last = max(began, log.stat().st_mtime if log.exists() else 0)
+        if now - told > 1800:
+            told = now
+            print(f"=== {(now - began) / 3600:.1f} h, steps {max(0, len(log.read_text().splitlines()) - 1) if log.exists() else 0}", flush=True)
+            subprocess.run("free -g | head -2; nvidia-smi --query-gpu=memory.used --format=csv,noheader", shell=True)
+        if now - began > seconds or now - last > quiet:
+            print("=== stopping:", "time is up" if now - began > seconds else "no progress", flush=True)
+            for s in (signal.SIGTERM, signal.SIGKILL):
+                try: os.killpg(job.pid, s)
+                except OSError: pass  # already gone
+                time.sleep(10)
+            job.wait()
+            break
+    saved = []
+    for f in sorted(folder.glob("*.safetensors"), key=lambda f: f.stat().st_mtime):
+        try:  # a version cut off while saving does not open
+            with safe_open(f, "pt") as t: saved.append(f) if len(list(t.keys())) else None
+        except Exception: f.unlink()
+    steps = max(0, len(log.read_text().splitlines()) - 1) if log.exists() else 0
+    print(f"=== {title}: {steps} steps, {len(saved)} saved versions, {(time.time() - began) / 3600:.1f} h, peak GPU {peak[0]} MiB", flush=True)
+    return saved
+
 def need(ok):
     if not ok: sys.exit("Stopped: the step above failed.")
 
@@ -32,6 +62,7 @@ threading.Thread(target=watch, daemon=True).start()
 run("machine", "nvidia-smi; free -g; df -h /kaggle/tmp /kaggle/working; python -c 'import torch; print(torch.__version__, torch.version.cuda)'", WORK)
 need(run("code", f"git clone -q https://github.com/modelscope/DiffSynth-Studio.git && cd DiffSynth-Studio && git checkout -q {CODE}", WORK))
 import torch
+from safetensors import safe_open
 cuda = "cuda13" if (torch.version.cuda or "").startswith("13") else "cuda12"
 need(run("install", f"pip uninstall -q -y torchao; pip install -q -e '.[audio]' 'entropack[{cuda}]' && python -c 'import torch, entropack, torchcodec; print(torch.__version__, torch.cuda.is_available())'"))
 
@@ -57,7 +88,12 @@ need(run("download models", f"timeout 2400 python {get} && du -sh {WORK}/models"
 os.environ["DIFFSYNTH_SKIP_DOWNLOAD"] = "True"
 
 rows = json.loads((DATA / "metadata.json").read_text())
+# Only the sharp clips where he blinks calmly (4 to 13 times a minute). In the others he blinks 26 to 41 times, or the picture is soft.
+rows = [r for r in rows if r["video"].startswith(("desk", "white"))]
 if TEST: rows = rows[:1] + [r for r in rows if r["video"].startswith("white")][:1]
+times = {}
+for r in rows: times[r["video"]] = times.get(r["video"], 0) + 1
+rows = list({r["video"]: r for r in rows}.values())  # prepare each clip once
 clips = WORK / "clips"; clips.mkdir(exist_ok=True)
 for r in rows: shutil.copy(DATA / r["video"], clips)
 (clips / "metadata.json").write_text(json.dumps(rows))
@@ -171,15 +207,24 @@ encode = f"""accelerate launch --num_processes 1 {t4} examples/vidu_s3/model_tra
 ready = run("prepare clips", encode)
 need(ready or TEST)  # a test still makes the "before" video, to check that step too
 
-repeat, epochs = (3, 1) if TEST else (1, EPOCHS)
-train = f"""accelerate launch --num_processes 1 {t4} examples/vidu_s3/model_training/train.py --dataset_base_path {WORK}/cache --dataset_repeat {repeat} \
- --model_id_with_origin_paths "{SMALL}avatar_mini_int8_4bpp_5bpp.safetensors" --learning_rate 1e-4 --num_epochs {epochs} --remove_prefix_in_ckpt pipe.dit. \
- --output_path {OUT}/lora --lora_base_model dit --lora_target_modules x_qkv,x_proj,a_qkv,a_proj,c_qkv,c_proj,linear_fc1,linear_fc2 --lora_rank 32 \
- --use_gradient_checkpointing --find_unused_parameters --enable_csv_log --task sft:train"""
+for i, r in enumerate(rows):  # clips listed more than once are trained on more often
+    for n in range(1, times[r["video"]]): shutil.copy(WORK / f"cache/0/{i}.pth", WORK / f"cache/0/{i}-{n}.pth")
+
 # The card only has room to learn from the newest half second of each clip at a time; the part before it is still used as history.
+def train(gpus, folder, more=""):
+    several = "--multi_gpu --num_machines 1 --mixed_precision no --dynamo_backend no" if gpus > 1 else ""
+    return f"""CUDA_VISIBLE_DEVICES={"0,1" if gpus > 1 else "0"} accelerate launch --num_processes {gpus} {several} {t4} examples/vidu_s3/model_training/train.py \
+ --dataset_base_path {WORK}/cache --dataset_repeat {3 if TEST else 1} \
+ --model_id_with_origin_paths "{SMALL}avatar_mini_int8_4bpp_5bpp.safetensors" --learning_rate 1e-4 --num_epochs {1 if TEST else 100} --remove_prefix_in_ckpt pipe.dit. \
+ --output_path {folder} --lora_base_model dit --lora_target_modules x_qkv,x_proj,a_qkv,a_proj,c_qkv,c_proj,linear_fc1,linear_fc2 --lora_rank 32 \
+ --use_gradient_checkpointing --use_gradient_checkpointing_offload --no-enable_grad_on_past_chunks --find_unused_parameters --enable_csv_log --task sft:train {more}"""
 if TEST: os.environ["LONGEST"] = "1"
-done = ready and run("train", train + " --use_gradient_checkpointing_offload --no-enable_grad_on_past_chunks")
-need(done or TEST)
+end = time.time() + HOURS * 3600
+trained = train_for("train on two GPUs", HOURS * 3600, train(2, OUT / "lora"), OUT / "lora")
+if not TEST and end - time.time() > 3600 or not trained:
+    more = f"--lora_checkpoint {trained[-1]}" if trained else ""
+    trained += train_for("train on one GPU", end - time.time(), train(1, OUT / "lora-one", more), OUT / "lora-one")
+need(trained)
 
 make = WORK / "make.py"
 make.write_text(f'''
@@ -212,11 +257,14 @@ images = pipe(prompts=[prompt], time_ranges=[[0.0, float(seconds)]], first_frame
 sound = torch.cat([torch.zeros(1, 2, 2000), audio], dim=-1)[..., :len(images) * 2000]
 write_video_audio(images, sound[0], sys.argv[2], fps=24, audio_sample_rate=48000)
 ''')
-trained = sorted((OUT / "lora").glob("*.safetensors"), key=lambda p: p.stat().st_mtime)
 # The untrained model blinked 131 times a minute (his real desk clips: 13), so the last two videos ask for open eyes.
 SAME, OPEN = "natural blinking", "a steady gaze with open eyes, blinking only once"
-videos = [("after", 512, SAME)] if TEST else [("after", 512, SAME), ("after-open-eyes", 512, OPEN), ("after-open-eyes-large", 640, OPEN)]
-for name, size, eyes in videos if trained else []:
-    run("video " + name, f"python {t4} {make} {trained[-1]} {OUT}/{name}.mp4 {size} '{eyes}'")
-need(done)
+half, last = trained[(len(trained) - 1) // 2], trained[-1]
+videos = [("after", last, 512, SAME)]
+if not TEST: videos += [("after-open-eyes", last, 512, OPEN), ("half-trained-open-eyes", half, 512, OPEN), ("after-open-eyes-large", last, 640, OPEN)]
+for name, weights, size, eyes in videos:
+    run("video " + name, f"python {t4} {make} {weights} {OUT}/{name}.mp4 {size} '{eyes}'")
+for f in trained:
+    if f not in (half, last): f.unlink()
+print("Kept:", half, last)
 print("Files:", [(str(p.relative_to(OUT)), p.stat().st_size // 1000) for p in OUT.rglob("*") if p.is_file()])
