@@ -95,8 +95,17 @@ def _log_probabilities(audio):
 
 
 def align(log_probabilities, ids: list[int]) -> list[float] | None:
-    """The average log probability of each sound over the frames where it best fits, in order (CTC forced alignment).
-    None if the audio is too short for the sounds."""
+    """The average log probability of each sound over the frames where it best fits. None if the audio is too short."""
+    import numpy as np
+    path = _best_path(log_probabilities, ids)
+    if path is None:
+        return None
+    return [float(np.clip(log_probabilities[path == 2 * i + 1, sound].mean(), FLOOR, 0)) for i, sound in enumerate(ids)]
+
+
+def _best_path(log_probabilities, ids: list[int]):
+    """Which sound each frame belongs to when all of them are said in order (CTC forced alignment): 1 for the first sound,
+    3 for the second and so on, and even numbers in between. None if the audio is too short for the sounds."""
     import numpy as np
     frames = len(log_probabilities)
     if not ids or 2 * len(ids) + 1 > frames:
@@ -119,8 +128,29 @@ def align(log_probabilities, ids: list[int]) -> list[float] | None:
     for t in range(frames - 1, 0, -1):
         state -= came_from[t, state]
         path.append(state)
-    path = np.array(path[::-1])
-    return [float(np.clip(log_probabilities[path == 2 * i + 1, sound].mean(), FLOOR, 0)) for i, sound in enumerate(ids)]
+    return np.array(path[::-1])
+
+
+def word_times(audio, text: str) -> list[tuple[float, float]]:
+    """When each word of a known text starts and ends, in seconds, in a recording of it (floats at 16 kHz)."""
+    import numpy as np
+    known, words = _vocabulary(), [_clean(w) for w in text.split()]
+    with _lock:
+        heard = _log_probabilities(audio)
+        best, fit = None, -np.inf
+        for way in expected_sounds(words):
+            ids = [known[s] for sounds in way for s in sounds]
+            path, scores = _best_path(heard, ids), align(heard, ids)
+            if path is not None and sum(scores) / len(scores) > fit:
+                best, fit = (way, path), sum(scores) / len(scores)
+    if best is None:
+        raise ValueError(f"The recording is too short for: {text}")
+    (way, path), frame, times, at = best, len(audio) / RATE / len(heard), [], 0
+    for sounds in way:
+        where = np.flatnonzero((path >= 2 * at + 1) & (path <= 2 * (at + len(sounds)) - 1)) if sounds else []
+        times.append((float(where[0] * frame), float((where[-1] + 1) * frame)) if len(where) else (times[-1] if times else (0.0, 0.0)))
+        at += len(sounds)
+    return times
 
 
 def score_words(audio, words: list[str]) -> list[dict]:

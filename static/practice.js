@@ -26,14 +26,6 @@ function examinerPicture() {
   if (photo) node.alt = "Your examiner"; else node.autoplay = node.loop = node.muted = node.playsInline = true;
   return node;
 }
-function hero(title, text, ...actions) {
-  const node = el("section", null, "hero"), words = box("words", el("h1", title), el("p", text), box("actions", ...actions));
-  const picture = examinerPicture();
-  node.append(words);
-  if (picture) node.append(picture); else node.classList.add("plain");
-  return node;
-}
-
 /* Home */
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -132,11 +124,9 @@ function streakPanel(activity) {
 }
 
 async function homePage() {
-  const { tests, activity, phrases } = await api(`/home?offset=${-new Date().getTimezoneOffset()}`);
+  const { tests, activity, phrases, question, best } = await api(`/home?offset=${-new Date().getTimezoneOffset()}`);
   const name = me.name.split(" ")[0];
-  const welcome = tests.length
-    ? hero(`Ready to speak, ${name}?`, "Take a full mock test, or warm up with one question.", linkButton("Take a mock test", "#test"), linkButton("Answer one question", "#practice=part1", "quiet"))
-    : hero(`Welcome, ${name}`, "Start with one question to get used to speaking to the examiner. It is free and does not use up a test.", linkButton("Answer one question", "#practice=part1"), linkButton("Take a mock test", "#test", "quiet"));
+  const line = tests.length ? "Take a full mock test, or warm up with the question he has for you." : "Start with his question to get used to speaking. It is free and does not use up a test.";
   const mend = el("section", null, "mend");
   mend.append(el("h2", phrases.due ? `${plural(phrases.due, "phrase")} to say better` : "Say it better"),
     el("p", phrases.due ? "These are mistakes from your own answers. Say each one correctly to learn it."
@@ -144,28 +134,29 @@ async function homePage() {
         : "When you make a mistake in a test, it comes here so you can practise saying it correctly."));
   if (phrases.learned) mend.append(el("p", `${plural(phrases.learned, "phrase")} learned so far.`));
   if (phrases.due) mend.append(linkButton("Practise now", "#practice=phrases"));
-  return [welcome, box("home-grid", progressPanel(tests), box("side", mend, streakPanel(activity)))];
+  return [homeStudio(name, question, line), content(box("home-grid", progressPanel(tests), box("side", mend, streakPanel(activity))), el("h2", "Got two minutes? Play a speaking game", "title"), gameTiles(best))];
 }
 
 /* Recording for practice: only the microphone, and only while it is needed */
 
 // Resolves to { audio, text, seconds }, or null if the student left the page.
-async function capture({ max, silence, meter, time, stop }) {
+async function capture({ max, silence, meter, time, stop, words = true, scene = null, tick = () => false }) {
   const here = location.hash;
   if (!stream) await openDevices(false);
   if (location.hash !== here) { closeDevices(); return null; }
-  const transcript = settings.listens ? { stop: async () => "" } : startTranscript();
+  const transcript = settings.listens || !words ? { stop: async () => "" } : startTranscript();
   return new Promise((resolve) => {
     const chunks = [];
-    let seconds = 0, spoken = 0, quiet = 0, noise = 0.01, done = false;
+    let seconds = 0, spoken = 0, quiet = 0, noise = 0.01, pauses = 0, first = null, done = false;
     const end = async (left) => {
       if (done) return;
       done = true;
       window.removeEventListener("hashchange", leave);
       onSamples = () => {};
       meter.style.setProperty("--level", 0);
+      scene?.style.setProperty("--v", 0);
       const text = await transcript.stop();
-      resolve(left ? null : { audio: encodeWav(chunks), text, seconds });
+      resolve(left ? null : { audio: encodeWav(chunks), text, seconds, spoken, pauses, first });
     };
     const leave = () => end(true);
     window.addEventListener("hashchange", leave);
@@ -175,10 +166,16 @@ async function capture({ max, silence, meter, time, stop }) {
       const length = samples.length / RATE, level = loudness(samples);
       seconds += length;
       noise = level < noise ? noise * 0.9 + level * 0.1 : Math.min(0.03, noise * 1.0005);
-      if (level > Math.max(0.008, noise * 3)) { spoken += length; quiet = 0; } else quiet += length;
+      if (level > Math.max(0.008, noise * 3)) {
+        if (spoken > 0.4 && quiet >= 1) pauses++;
+        first ??= seconds;
+        spoken += length;
+        quiet = 0;
+      } else quiet += length;
       meter.style.setProperty("--level", Math.min(1, level * 8).toFixed(2));
       if (time) time.textContent = `${formatTime(seconds)} of ${formatTime(max)}`;
-      if (seconds >= max || (silence && spoken > 0.4 && quiet >= silence)) end(false);
+      scene?.style.setProperty("--v", Math.min(1, level * 6).toFixed(2));
+      if (tick({ seconds, spoken, quiet }) || seconds >= max || (silence && spoken > 0.4 && quiet >= silence)) end(false);
     };
   });
 }
@@ -201,17 +198,45 @@ function listenButton(label, play) {
   });
   return node;
 }
+// Headphones and speakers sleep when nothing plays, and need a moment to wake up. Without this, the first short word ("Is",
+// "What") is lost. A sound far too quiet to hear keeps them awake until a minute after the last time he spoke.
+const WAKE_MS = 500;
+let speakers, asleep = true, sleepTimer;
+async function wakeSpeakers() {
+  clearTimeout(sleepTimer);
+  sleepTimer = setTimeout(() => { asleep = true; speakers.suspend(); }, 60000);
+  if (!speakers) {
+    speakers = new AudioContext();
+    const hush = speakers.createBufferSource(), noise = speakers.createBuffer(1, speakers.sampleRate, speakers.sampleRate);
+    noise.getChannelData(0).forEach((_, i, all) => { all[i] = (Math.random() - 0.5) * 0.0006; });
+    hush.buffer = noise;
+    hush.loop = true;
+    hush.connect(speakers.destination);
+    hush.start();
+  }
+  if (!asleep && speakers.state === "running") return;
+  await Promise.race([speakers.resume(), sleep(1000)]); // a browser that does not allow sound yet never answers
+  await sleep(WAKE_MS);
+  asleep = false;
+}
+
 let playing = null;
-function stopSound() { if (playing) { playing.pause(); playing.src = ""; } }
+function stopSound() { if (playing) { playing.stopped = true; playing.pause(); playing.src = ""; } }
+// Plays once the speakers are awake, unless it was stopped while waiting.
+async function playAwake(audio) {
+  audio.preload = "auto";
+  await wakeSpeakers();
+  if (!audio.stopped) await audio.play();
+}
 function playSound(url, started = () => {}) {
   return new Promise((resolve) => {
     const audio = playing = new Audio(url);
     audio.onpause = () => { if (!audio.ended) resolve(true); }; // stopped by stopSound()
     audio.onplaying = started;
     audio.onended = () => resolve(true);
-    audio.onerror = () => resolve(false);
-    audio.play().catch(() => resolve(false));
-    window.addEventListener("hashchange", () => { audio.pause(); resolve(true); }, { once: true });
+    audio.onerror = () => resolve(Boolean(audio.stopped));
+    playAwake(audio).catch(() => resolve(Boolean(audio.stopped)));
+    window.addEventListener("hashchange", () => { audio.stopped = true; audio.pause(); resolve(true); }, { once: true });
   });
 }
 
@@ -230,64 +255,66 @@ async function playAll(urls, started) {
 /* Choosing what to practise */
 
 async function practicePage() {
-  if (me.needs_permission) return [el("h1", "Practice"), el("p", "A parent needs to agree before we can listen to your voice.", "note"), linkButton("See how to ask", "#test")];
-  const { due, later, learned } = await api("/practice/phrases");
-  const choices = Object.entries(KINDS).map(([kind, [title, text]]) => {
+  if (me.needs_permission) {
+    return [band({ title: "Practice", text: "A parent needs to agree before we can listen to your voice.", say: "Ask at home first. I will wait for you.", extra: [box("actions", linkButton("See how to ask", "#test"))] })];
+  }
+  const [{ due, later, learned }, best] = await Promise.all([api("/practice/phrases"), api("/practice/scores")]);
+  const mend = el("a", null, "choice strong"), stack = el("div", null, "stack");
+  mend.href = "#practice=phrases";
+  for (const phrase of due.slice(0, 3)) { const slip = el("p"); slip.append(el("del", phrase.quote)); stack.append(slip); }
+  mend.append(box("", el("h3", "Say it better"), el("p", due.length ? `${plural(due.length, "phrase")} from your own mistakes to say correctly.`
+    : later || learned ? "Nothing to repeat today. Well done." : "Your mistakes will appear here after a test or a question.")), stack);
+  const choices = Object.entries(KINDS).map(([kind, [title, text]], i) => {
     const card = el("a", null, "choice");
     card.href = `#practice=${kind}`;
-    card.append(el("h2", title), el("p", text));
+    card.append(el("span", ["Part 1", "Part 3", "Part 2"][i], "tag"), el("h3", title), el("p", text));
     return card;
   });
-  const mend = el("a", null, "choice strong");
-  mend.href = "#practice=phrases";
-  mend.append(el("h2", "Say it better"), el("p", due.length ? `${plural(due.length, "phrase")} from your own mistakes to say correctly.`
-    : later || learned ? "Nothing to repeat today. Well done." : "Your mistakes will appear here after a test or a question."));
-  return [el("h1", "Practice"), el("p", "Practise as often as you like. It does not use up your tests, and these recordings are checked and then deleted."),
-    box("choices", mend, ...choices)];
+  choices.sort((a, b) => a.textContent.localeCompare(b.textContent));
+  return [band({ title: "Practise as often as you like", text: "It never uses up your tests. Your recordings are checked and then deleted.", say: due.length ? "Shall we fix your mistakes, or play a game?" : "Pick a game. I will start." }),
+    content(el("h2", "Play", "title"), gameTiles(best), el("h2", "Train for the exam", "title"), box("choices", mend, ...choices))];
 }
 
 /* One question */
 
 let questionSeen = "";
 async function questionPage(kind) {
-  const question = await api(`/practice/question?kind=${kind}&previous=${questionSeen}`);
+  const chosen = chosenQuestion, question = chosen || await api(`/practice/question?kind=${kind}&previous=${questionSeen}`);
+  chosenQuestion = null;
   questionSeen = question.id;
-  const stage = el("div", null, "stage"), card = el("section", null, "question");
-  card.append(el("p", KINDS[kind][0], "kind"), el("h1", question.text));
-  if (question.card) card.append(el("p", "You should say:"), list(question.card.points), el("p", question.card.final));
-  const picture = examinerPicture();
-  if (picture) { card.classList.add("asked"); card.append(picture); }
-  const message = el("p", null, "error"), ring = el("div", null, "mic"), time = el("span", null, "time"), stop = button("I’ve finished", "", null);
-  message.setAttribute("role", "alert");
-  const controls = el("div", null, "controls");
+  const room = talkRoom(KINDS[kind][0]), { controls, message } = room, below = content();
+  const ring = el("div", null, "mic"), time = el("span", null, "time"), stop = button("I’ve finished", "", null);
+  room.title.textContent = question.text;
+  if (question.card) room.extra.append(box("topic-card", el("p", "You should say:"), list(question.card.points), el("p", question.card.final)));
   const again = () => button("Another question", "quiet", route);
-  const ready = (label) => {
-    controls.replaceChildren(button(label, "", start), question.clip ? listenButton("Hear the question", (started) => playSound(question.clip, started)) : "", again());
-  };
+  const hear = () => room.ask(question);
+  const ready = (label) => controls.replaceChildren(button(label, "", start), question.clip ? button("Hear it again", "quiet", hear) : "", again());
+  const fail = (text) => { message.className = "verdict error"; message.textContent = text; ready("Try again"); };
   async function start() {
+    stopReading();
+    room.title.textContent = question.text;
     message.textContent = "";
+    message.className = "verdict";
     controls.replaceChildren(ring, time, stop);
     time.textContent = "Starting";
     let answer;
-    try { answer = await capture({ max: question.max_seconds, silence: kind === "part2" ? 0 : 4, meter: ring, time, stop }); } catch (error) {
-      message.textContent = micProblem(error);
-      ready("Try again");
-      return;
-    }
+    try { answer = await capture({ max: question.max_seconds, silence: kind === "part2" ? 0 : 4, meter: ring, time, stop, scene: room.picture }); } catch (error) { fail(micProblem(error)); return; }
     if (!answer) return;
     closeDevices();
     controls.replaceChildren(el("p", "Listening to your answer", "working"));
     try {
       const result = await api("/practice/answers", form({ question: question.id, audio: answer.audio, transcript: answer.text.slice(0, 10000) }));
-      if (!stage.isConnected) return;
-      showAnswer(stage, question, result, answer, ready);
-    } catch (error) { message.textContent = error.message; ready("Try again"); }
+      if (!room.node.isConnected) return;
+      showAnswer(below, question, result, answer, ready);
+    } catch (error) { fail(error.message); }
   }
   async function getReady() {
+    stopReading();
     const notes = el("textarea"), here = location.hash;
     notes.placeholder = "Make notes here";
     notes.setAttribute("aria-label", "Your notes");
-    card.append(notes);
+    room.extra.querySelector("textarea")?.remove();
+    room.extra.append(notes);
     controls.replaceChildren(time, stop);
     stop.textContent = "I’m ready to speak";
     await new Promise((resolve) => {
@@ -300,11 +327,13 @@ async function questionPage(kind) {
       stop.onclick = finish;
     });
     stop.textContent = "I’ve finished";
-    if (location.hash === here && stage.isConnected) start();
+    if (location.hash === here && room.node.isConnected) start();
   }
-  stage.append(card, controls, message);
   if (kind === "part2") controls.replaceChildren(button("Start preparing", "", getReady), again()); else ready("Answer now");
-  return [stage];
+  // He asks at once. A question the student has already heard on the home page starts with the answer.
+  if (chosen) whenShown(room.node, start);
+  else if (question.clip && navigator.userActivation?.hasBeenActive) whenShown(room.node, hear);
+  return [room.node, below];
 }
 
 function paceAdvice(r, kind) {
@@ -329,7 +358,7 @@ function showAnswer(stage, question, r, answer, ready) {
   sound.controls = true;
   sound.src = URL.createObjectURL(answer.audio);
   window.addEventListener("hashchange", () => URL.revokeObjectURL(sound.src), { once: true });
-  const tips = el("div", null, "tips");
+  const tips = el("div", null, "tips panel");
   async function loadTips() {
     tips.replaceChildren(el("p", "Writing tips on your answer. This can take up to a minute.", "working"));
     try {
@@ -343,9 +372,10 @@ function showAnswer(stage, question, r, answer, ready) {
       if (t.mistakes.length) tips.append(linkButton("Practise saying these correctly", "#practice=phrases", "quiet"));
     } catch (error) { tips.replaceChildren(el("p", error.message, "error"), button("Try again", "quiet", loadTips)); }
   }
-  result.append(el("h2", "How you spoke"), facts, list(paceAdvice(r, question.kind)), el("h2", "What we heard"), el("p", r.text), sound, tips);
+  result.append(box("panel", el("h2", "How you spoke"), facts, list(paceAdvice(r, question.kind))), box("panel", el("h2", "What we heard"), el("p", r.text, "said"), sound), tips);
   stage.append(result);
   ready("Answer again");
+  result.scrollIntoView({ behavior: calm.matches ? "auto" : "smooth", block: "start" });
   loadTips();
 }
 function mistakeBlock(m) {
@@ -361,45 +391,53 @@ function mistakeBlock(m) {
 async function phrasesPage() {
   const { due, later, learned } = await api("/practice/phrases");
   if (!due.length) {
-    return [el("h1", "Say it better"), el("p", later ? `Nothing to repeat today. ${plural(later, "phrase")} will come back in the next days, and ${learned} learned so far.`
-      : "No phrases yet. Your mistakes from tests and practice questions come here, so you can say them correctly."), linkButton("Answer one question", "#practice=part1")];
+    return [band({ title: "Say it better", text: later ? `Nothing to repeat today. ${plural(later, "phrase")} will come back in the next days, and ${learned} learned so far.`
+      : "No phrases yet. Your mistakes from tests and practice questions come here, so you can say them correctly.", say: later ? "Well done. Come back tomorrow." : "Answer a question first.",
+    extra: [box("actions", linkButton("Answer one question", "#practice=part1"))] })];
   }
-  const round = due.slice(0, 10), stage = el("div", null, "stage"), total = round.length;
+  const round = due.slice(0, 10), total = round.length, room = talkRoom("Say it better"), { controls, message } = room;
   let right = 0, done = 0;
-  const turn = () => {
+  const bar = el("progress");
+  bar.max = total;
+  bar.setAttribute("aria-label", "Phrases finished");
+  const turn = (auto) => {
     const phrase = round[0];
+    message.textContent = "";
+    message.className = "verdict";
+    bar.value = done;
     if (!phrase) {
       closeDevices();
-      stage.replaceChildren(el("h1", right === total ? "All correct" : "Round finished"),
-        el("p", `You said ${right} of ${plural(total, "phrase")} correctly the first time. They will come back in a few days, so you don’t forget them.`),
-        box("actions", due.length > total ? button("Next round", "", route) : null, linkButton("Back to practice", "#practice", due.length > total ? "quiet" : "")));
+      room.title.textContent = right === total ? "All correct" : "Round finished";
+      room.extra.replaceChildren(el("p", `You said ${right} of ${plural(total, "phrase")} correctly the first time. They will come back in a few days, so you don’t forget them.`));
+      controls.replaceChildren(...(due.length > total ? [button("Next round", "", route)] : []), linkButton("Back to practice", "#practice", due.length > total ? "quiet" : ""));
       return;
     }
-    const card = el("section", null, "question"), before = el("p"), better = el("p", phrase.better, "better"), message = el("p", null, "verdict"), controls = el("div", null, "controls");
-    message.setAttribute("role", "status");
+    const before = el("p", null, "before");
     before.append("You said: ", el("del", phrase.quote));
-    const bar = el("progress");
-    bar.max = total;
-    bar.value = done;
-    bar.setAttribute("aria-label", "Phrases finished");
-    card.append(before, el("p", "Say it like this:"), better, el("p", phrase.why));
-    const next = () => { round.shift(); done++; turn(); };
-    const hear = async (started) => { if (!await playSound(`/api/practice/phrases/${phrase.id}/voice`, started)) await speakSentence(phrase.better); };
-    const idle = (label) => controls.replaceChildren(button(label, "", say), listenButton("Hear it", hear), button("Skip this phrase", "quiet", async () => {
+    room.title.textContent = phrase.better;
+    room.extra.replaceChildren(before, el("p", phrase.why), bar);
+    const next = () => { round.shift(); done++; turn(true); };
+    const hear = async () => {
+      stopReading();
+      if (!await playInStudio(room.picture, `/api/practice/phrases/${phrase.id}/voice`)) { if (room.node.isConnected && round[0] === phrase) await speakSentence(phrase.better); }
+    };
+    const idle = (label) => controls.replaceChildren(button(label, "", say), button("Hear it", "quiet", hear), button("Skip this phrase", "quiet", async () => {
+      stopReading();
       try { await api(`/practice/phrases/${phrase.id}/skip`, { method: "POST" }); } catch (error) { message.textContent = error.message; return; }
       next();
     }));
     async function say() {
+      stopReading();
       message.textContent = "";
       message.className = "verdict";
       const ring = el("div", null, "mic"), stop = button("I’ve finished", "", null);
       controls.replaceChildren(ring, el("span", "Say the phrase", "time"), stop);
       try {
-        const answer = await capture({ max: 15, silence: 1.2, meter: ring, stop });
+        const answer = await capture({ max: 15, silence: 1.2, meter: ring, stop, scene: room.picture });
         if (!answer) return;
         controls.replaceChildren(el("p", "Checking", "working"));
         const r = await api(`/practice/phrases/${phrase.id}`, form({ audio: answer.audio, transcript: answer.text.slice(0, 1000) }));
-        better.replaceChildren(...r.words.flatMap((w) => [el("span", w.word, w.heard ? "heard" : "missed"), " "]));
+        room.title.replaceChildren(...r.words.flatMap((w) => [el("span", w.word, w.heard ? "heard" : "missed"), " "]));
         message.classList.add(r.ok ? "good" : "error");
         if (r.ok) {
           if (!phrase.missed) right++;
@@ -415,10 +453,10 @@ async function phrasesPage() {
       } catch (error) { message.classList.add("error"); message.textContent = micProblem(error); idle("Try again"); }
     }
     idle("Say it now");
-    stage.replaceChildren(bar, card, controls, message);
+    if (auto) whenShown(room.node, hear);
   };
-  turn();
-  return [stage];
+  turn(navigator.userActivation?.hasBeenActive);
+  return [room.node];
 }
 
 const PRACTICE = { part1: () => questionPage("part1"), part2: () => questionPage("part2"), part3: () => questionPage("part3"), phrases: phrasesPage };

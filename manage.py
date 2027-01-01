@@ -8,7 +8,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from app import accounts, clips, storage, voice
+from app import accounts, clips, listening, practice, storage, voice
 
 
 def main() -> None:
@@ -38,6 +38,7 @@ def main() -> None:
     p.add_argument("audio", type=Path, help="16-bit mono WAV")
     p.add_argument("timings", type=Path, help="JSON list of characters with start_time and end_time")
     p.add_argument("out", type=Path, help="folder for the clips")
+    commands.add_parser("time-words", help="prepare the recorded questions for practice, and measure when each word is said")
     args = parser.parse_args()
 
     storage.init_schema()
@@ -68,6 +69,11 @@ def main() -> None:
             found = clips.cut_take(args.audio, json.loads(args.timings.read_text(encoding="utf-8")), args.out)
             left = [line for name, line in clips.script() if not any(args.out.glob(f"{name}.*"))]
             print(f"Cut {len(found)} lines. {len(left)} of {len(clips.script())} lines have no clip in {args.out} yet.")
+        elif args.command == "time-words":
+            if not listening.available():
+                sys.exit("The free speech analysis is not installed. See README.md.")
+            cut, timed = clips.time_words({q["text"]: q["line"] for q in practice.QUESTIONS.values()})
+            print(f"Measured the words of {timed} questions, and took the reaction off {cut} of them.")
     except accounts.AccountError as e:
         sys.exit(str(e))
 

@@ -54,12 +54,16 @@ the software to others, so ask a lawyer before you do.
 | `app/accounts.py` | Users, logins, schools and test allowances |
 | `static/parent.html` | Page where a parent gives or withdraws permission |
 | `app/clips.py`, `app/voice.py`, `app/natural.py` | Recorded examiner clips, the free voice, and the copied voice |
+| `app/intonation.py` | Checks that a sentence ends with a natural tone |
 | `evals/` | Compares our bands with known bands |
-| `static/` | The exam room, and the home and practice pages (`practice.js`) |
+| `static/` | The exam room and report (`app.js`), home and practice (`practice.js`), the studio scene and front page (`studio.js`), and the speaking games (`games.js`) |
 
 Recordings and reports are stored in `data/`, which is not committed.
 
 ## Practice between tests
+
+Three speaking games (Rapid fire, Don't stop and Echo) keep only the best score. The first two measure speed and length in the
+browser; Echo checks the words.
 
 Practice does not use up a test. A student answers one question and sees their pace, pauses and words, then tips from the
 AI. Mistakes from graded tests and from these tips become phrases to say correctly, which come back after 1, 3, 7 and 21
@@ -88,11 +92,17 @@ To correct a mistyped date of birth: `.venv/bin/python manage.py set-birth-date 
 ## Examiner clips
 
 `docs/examiner-script.csv` lists every scripted line with its file name. Put each recording in `media/examiner/` under
-that name (`.mp4`, `.webm`, `.m4a`, `.mp3` or `.wav`), plus a silent looping `idle.mp4` of the examiner listening, or a photo of them as `idle.jpg`. Lines without
+that name (`.mp4`, `.webm`, `.m4a`, `.mp3` or `.wav`), plus a silent looping `idle.mp4` of the examiner listening, or a photo of them as `idle.jpg`. For the
+studio scene on the front page, add `cutout.webp` (or `.png`): the examiner from the chest up, looking at the camera, with a transparent background. He appears
+on every page, behind the desk. Lines without
 a recording use the computer voice. Claude normally writes the last question of each Part 1 topic and most of Part 3, to
 react to the answers. A question that has a recording is asked as written instead, unless the free voice below is installed. The spoken feedback is different for
 every student, so it always uses the computer voice until a cloned voice is added. Changing the wording of a line changes its file name, so recreate the script after editing questions:
 `.venv/bin/python manage.py examiner-script > docs/examiner-script.csv`
+
+After adding or changing recordings, run `.venv/bin/python manage.py time-words` (it needs the free speech analysis). Some
+lines begin with a reaction to an earlier answer ("I see."). Practice asks one question at a time, so this saves a copy of the
+question alone. It also measures when each word is said, so that the words on the screen keep pace with the voice.
 
 When the short reactions in `app/exam.py` are recorded too, the AI picks the one that suits each answer and a recorded
 question follows, so the whole test is in one voice. Set `LIVE_QUESTIONS=1` in `.env` to have questions made up instead.
@@ -127,7 +137,8 @@ media/natural-voice/venv/bin/hf download mlx-community/Qwen3-TTS-12Hz-1.7B-Base-
 Put 10 to 15 seconds of the examiner speaking clearly, ending in silence, in `media/examiner-voice/reference-quiet-end.wav`, and
 exactly what they say in `reference.txt` beside it. A phrase takes about a second. The voice and the local model do not fit in
 16 GB together, so they take turns. During a test or grading, and without this voice, phrases use the free voice above.
-Speech recognition checks each phrase before a student hears it, because the model can get a word wrong.
+Speech recognition checks each phrase before a student hears it, because the model can get a word wrong. The tune is checked too
+(`app/intonation.py`): statements and "what" questions should fall at the end, and yes/no questions should rise. The best of up to four takes is kept.
 
 ### Long HeyGen takes
 

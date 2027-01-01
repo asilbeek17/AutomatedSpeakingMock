@@ -22,7 +22,7 @@ def main(model_dir: str, reference: str, words: str) -> None:
     def speak(text: str, out: str) -> float:
         # A limit on the length, because the model can go on making sound after the last word.
         pieces = [np.array(r.audio) for r in model.generate(text, ref_audio=reference, ref_text=words, lang_code="english",
-                                                            temperature=0.6, max_tokens=int(60 + len(text) * 2.2),
+                                                            temperature=0.8, max_tokens=int(60 + len(text) * 2.2),
                                                             # Otherwise it also makes the whole sample again each time.
                                                             stream=True, streaming_interval=1.0)]
         sound = np.concatenate(pieces)

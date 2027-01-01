@@ -14,6 +14,16 @@ let settings = {}; // what this server can do, from /api/config
 
 function show(id) {
   for (const screen of document.querySelectorAll(".screen")) screen.hidden = screen.id !== id;
+  $("log-in").hidden = id !== "auth";
+  document.body.classList.toggle("in-exam", id === "exam");
+}
+// Changes the page. Where the browser can, the examiner moves from his old place to his new one.
+async function change(draw) {
+  if (!document.startViewTransition || calm.matches || document.hidden) { draw(); return; }
+  const moving = document.startViewTransition(draw);
+  moving.ready.catch(() => {});
+  moving.finished.catch(() => {});
+  await moving.updateCallbackDone;
 }
 function el(tag, text, className) {
   const node = document.createElement(tag);
@@ -108,7 +118,8 @@ async function setUpIdle(url) {
   document.querySelector(".voice").hidden = true;
 }
 
-function playClip(url) {
+async function playClip(url) {
+  await wakeSpeakers();
   return new Promise((resolve) => {
     const video = $("clip");
     let timer;
@@ -217,12 +228,13 @@ function feedbackVoice(language) {
   return language === "en" ? voice : speechSynthesis.getVoices().find((v) => v.lang.startsWith(language)) || null;
 }
 // `recordings` holds the server's recordings for each block, in the examiner's own voice. Without them, the browser reads.
-async function readAloud(blocks, language, recordings = [], started = () => {}) {
+async function readAloud(blocks, language, recordings = [], started = () => {}, turned = () => {}) {
   stopReading();
   const mine = reading, reader = feedbackVoice(language);
   for (const [i, block] of blocks.entries()) {
     const urls = recordings[i] || [];
     block.classList.add("now");
+    turned(i);
     let heard = urls.length > 0;
     for (const [j, url] of urls.entries()) {
       heard = await playThenLoad(url, urls[j + 1] || recordings[i + 1]?.[0], started);
@@ -410,65 +422,88 @@ function button(label, className, onClick) {
   return node;
 }
 
-function feedbackSection(id, r, spoken) {
-  const wrap = el("div", null, "feedback"), left = el("div"), right = el("div"), tile = el("div", null, "tile examiner"), bars = el("div", null, "voice");
-  bars.append(...Array.from({ length: 5 }, () => el("i")));
-  const picture = examinerPicture();
-  if (picture) { tile.classList.add("photo"); tile.append(picture); }
-  tile.append(bars, el("span", "AI examiner", "name"));
-  left.append(tile);
-  const keys = ["part1", "part2", "part3", "closing"], blocks = keys.map((key) => el("p", r.spoken_feedback[key]));
-  const recordings = keys.map((key) => spoken[key] || []);
-  ["Part 1", "Part 2", "Part 3", "To finish"].forEach((title, i) => right.append(el("h3", title), blocks[i]));
+const PART_KEYS = { part1: "Part 1", part2: "Part 2", part3: "Part 3", closing: "To finish" };
+
+// His spoken feedback: the button is in his bubble at the top, and the words are in the cards below.
+function spokenFeedback(id, r, spoken, top) {
+  const keys = Object.keys(PART_KEYS), blocks = keys.map((key) => el("p", r.spoken_feedback[key])), recordings = keys.map((key) => spoken[key] || []);
+  const cards = el("div", null, "feedback");
+  keys.forEach((key, i) => cards.append(box("panel", el("h3", PART_KEYS[key]), blocks[i])));
+  const bubble = top.picture.querySelector(".bubble"), line = bubble.querySelector(".says"), first = line.textContent;
   if (recordings[0].length || feedbackVoice(r.language)) {
     let active = false;
-    const toggle = button("Listen to the feedback", "", async () => {
+    const toggle = button("Listen to my feedback", "", async () => {
       if (active) { stopReading(); return; }
       active = true;
       toggle.textContent = "Getting ready. Press to stop";
-      await readAloud(blocks, r.language, recordings, () => { toggle.textContent = "Stop"; tile.classList.add("speaking"); });
+      await readAloud(blocks, r.language, recordings, () => { toggle.textContent = "Stop"; top.picture.classList.add("speaking"); },
+        (i) => { line.textContent = i === 3 ? "And one last thing." : `Let’s look at Part ${i + 1}.`; });
       active = false;
-      toggle.textContent = "Listen to the feedback";
-      tile.classList.remove("speaking");
+      toggle.textContent = "Listen to my feedback";
+      line.textContent = first;
+      top.picture.classList.remove("speaking");
     });
-    left.append(toggle);
+    bubble.append(box("bubble-actions", toggle));
     if (justFinished === id) toggle.onclick();
   } else {
-    left.append(el("p", "This computer has no voice for this language, so please read the feedback here."));
+    cards.prepend(el("p", "This computer has no voice for this language, so please read the feedback here.", "note"));
   }
   justFinished = null;
-  wrap.append(left, right);
-  return section("Your examiner’s feedback", wrap);
+  return cards;
+}
+
+// Mistakes as cards. The student can cover the corrections and try to find them first.
+function mistakeCards(mistakes, mine) {
+  const cards = el("div", null, "mistakes"), nodes = mistakes.map(mistakeBlock);
+  const cover = button("Test yourself: cover the corrections", "quiet", () => {
+    const covered = cards.classList.toggle("covered");
+    cover.textContent = covered ? "Show all corrections" : "Test yourself: cover the corrections";
+    for (const node of nodes) {
+      node.classList.remove("open");
+      const peek = node.querySelector(".peek");
+      if (covered && !peek) node.append(button("Show the correction", "quiet peek", () => node.classList.add("open")));
+    }
+  });
+  cards.append(...nodes);
+  return [cards, box("actions", mine ? linkButton("Practise saying these correctly", "#practice=phrases") : null, cover)];
+}
+
+// The interview again, as a conversation.
+function conversationReplay(id, transcript) {
+  const chat = el("ol", null, "chat");
+  for (const a of transcript) {
+    const asked = el("li", null, "asked"), said = el("li", null, "answered"), audio = el("audio");
+    if (settings.cutout) { const face = el("span", null, "face"); face.style.backgroundImage = `url("${settings.cutout}")`; asked.append(face); }
+    asked.append(el("p", a.question));
+    audio.controls = true;
+    audio.preload = "none";
+    audio.src = `/api/sessions/${id}/audio/${a.seq}`;
+    audio.onplay = () => { for (const other of chat.querySelectorAll("audio")) if (other !== audio) other.pause(); };
+    said.append(el("p", a.answer || "No speech was recognised."), audio);
+    chat.append(asked, said);
+  }
+  return chat;
 }
 
 function renderReport(id, r, mine, spoken) {
-  const page = $("report");
-  const score = el("div", null, "score");
-  const overall = el("div", null, "overall");
-  overall.append(el("span", "Estimated overall band"), el("b", r.overall == null ? "–" : r.overall.toFixed(1)),
-    el("span", r.overall == null ? "Needs all four criteria" : r.mode === "short" ? "From a short practice test" : "From a full test"));
-  const bars = el("div");
+  const overall = r.overall == null ? "–" : r.overall.toFixed(1), bars = el("dl", null, "bands");
   for (const c of r.criteria) {
-    const bar = el("div", null, "bar"), track = el("div", null, "track"), fill = el("div");
-    fill.style.width = `${(c.band ?? 0) / 9 * 100}%`;
-    track.append(fill);
-    bar.append(el("span", c.name), el("b", c.band ?? "Not graded"), track);
-    bars.append(bar);
+    const cell = el("div");
+    cell.style.setProperty("--b", c.band ?? 0);
+    cell.append(el("dt", c.name), el("dd", c.band ?? "Not graded"));
+    bars.append(cell);
   }
-  score.append(overall, bars);
+  const top = band({ title: "Your speaking report", size: "result-band", say: r.overall == null ? "I have some feedback for you." : `You reached band ${overall}. Shall I tell you what I noticed?`,
+    extra: [box("overall", el("b", overall), el("span", r.overall == null ? "An overall band needs all four criteria" : `Estimated overall band, from a ${r.mode === "short" ? "short practice" : "full"} test`)), bars] });
 
   const criteria = el("div", null, "criteria");
   for (const c of r.criteria.filter((c) => c.band != null)) {
-    const block = el("div");
-    block.append(el("h3", `${c.name}: ${c.band}`), el("p", c.evidence), el("p", `To reach the next band: ${c.next_band_advice}`));
-    criteria.append(block);
+    criteria.append(box("panel", box("criterion", el("h3", c.name), el("b", c.band)), el("p", c.evidence), el("p", `To reach the next band: ${c.next_band_advice}`, "step-up")));
   }
-  const mistakes = r.mistakes.map(mistakeBlock);
-  if (mine && mistakes.length) mistakes.push(linkButton("Practise saying these correctly", "#practice=phrases"));
   const f = r.fluency;
   const speech = [
     `You spoke ${f.words} words, about ${f.words_per_minute} words per minute.`,
-    `You paused for one second or longer ${f.long_pauses} times. The longest pause was ${f.longest_pause_seconds} seconds.`,
+    `You paused for one second or longer ${plural(f.long_pauses, "time")}. The longest pause was ${f.longest_pause_seconds} seconds.`,
   ];
   if (r.pronunciation?.weak_sounds?.length) {
     speech.push(`Sounds to practise: ${r.pronunciation.weak_sounds.map((s) => `${s.sound}, in words like ${s.words.join(", ")}`).join("; ")}.`);
@@ -476,14 +511,6 @@ function renderReport(id, r, mine, spoken) {
   if (r.pronunciation?.weak_words?.length) {
     speech.push(`Words to practise saying: ${r.pronunciation.weak_words.slice(0, 12).map((w) => w.word).join(", ")}.`);
   }
-  const answers = r.transcript.map((a) => {
-    const block = el("div", null, "answer"), audio = el("audio");
-    audio.controls = true;
-    audio.preload = "none";
-    audio.src = `/api/sessions/${id}/audio/${a.seq}`;
-    block.append(el("strong", a.question), el("p", a.answer || "No speech was recognised."), audio);
-    return block;
-  });
   const actions = el("div", null, "actions");
   if (mine) actions.append(
     button("Take another test", "", newTest),
@@ -492,52 +519,62 @@ function renderReport(id, r, mine, spoken) {
       try { await api(`/sessions/${id}`, { method: "DELETE" }); } catch (error) { alert(error.message); return; }
       location.hash = "history";
     }));
-
-  page.replaceChildren(el("h1", "Your speaking report"), score);
-  if (r.note) page.append(el("p", r.note, "note"));
-  page.append(
-    feedbackSection(id, r, spoken),
-    section("What you did well", list(r.strengths)),
-    section("Your four criteria", criteria),
-    section("Mistakes to fix", ...(mistakes.length ? mistakes : [el("p", "No clear mistakes were found.")])),
-    section("Your study plan", list(r.study_plan)),
-    section("How you spoke", list(speech)),
-    section("Your answers", ...answers),
-    el("p", "These bands are estimates from an AI examiner. They are not official IELTS results, and this service is not connected with IELTS.", "note"),
-    actions);
+  const parts = {
+    Feedback: section("Your examiner’s feedback", spokenFeedback(id, r, spoken, top)),
+    Bands: section("Why you got these bands", criteria),
+    Mistakes: section("Mistakes to fix", ...(r.mistakes.length ? mistakeCards(r.mistakes, mine) : [el("p", "No clear mistakes were found.")])),
+    Plan: section("What to do next", box("plan", box("panel", el("h3", "You did this well"), list(r.strengths)), box("panel", el("h3", "Your study plan"), list(r.study_plan)), box("panel", el("h3", "How you spoke"), list(speech)))),
+    Interview: section("Your interview again", conversationReplay(id, r.transcript)),
+  };
+  const jump = el("nav", null, "jump");
+  jump.setAttribute("aria-label", "Parts of this report");
+  for (const [name, part] of Object.entries(parts)) jump.append(button(name, "quiet", () => part.scrollIntoView({ behavior: calm.matches ? "auto" : "smooth" })));
+  const body = content(r.note ? el("p", r.note, "note") : null, ...Object.values(parts),
+    el("p", "These bands are estimates from an AI examiner. They are not official IELTS results, and this service is not connected with IELTS.", "soft"), actions);
+  $("report").replaceChildren(top, jump, body);
+  window.scrollTo(0, 0);
 }
 
 async function openReport(id) {
   const page = $("report");
-  show("report");
   const bar = el("progress"), stage = el("p", "Starting", "working");
   bar.setAttribute("aria-label", "Listening to your answers");
-  page.replaceChildren(el("h1", "Reviewing your test"), stage, bar, el("p", "This can take a few minutes. You can keep this page open, or find the report later under My tests."));
+  const problem = (title, text, action) => page.replaceChildren(band({ title, text, extra: [box("actions", action)] }));
+  let waiting = false;
   while (location.hash === `#report=${id}`) {
     let result;
     try {
       result = await api(`/sessions/${id}/report`);
     } catch (error) {
-      page.replaceChildren(el("h1", "Report unavailable"), el("p", error.message), button("Try again", "", () => openReport(id)));
+      problem("Report unavailable", error.message, button("Try again", "", () => openReport(id)));
+      show("report");
       return;
     }
-    if (result.status === "done") return renderReport(id, result.report, result.mine, result.voice);
+    if (location.hash !== `#report=${id}`) return;
+    if (result.status === "done") { await change(() => { renderReport(id, result.report, result.mine, result.voice); show("report"); }); return; }
     if (result.status === "failed") {
-      page.replaceChildren(el("h1", "Your test could not be graded"), el("p", result.error), button("Grade again", "", async () => {
+      problem("Your test could not be graded", result.error, button("Grade again", "", async () => {
         try { await api(`/sessions/${id}/regrade`, { method: "POST" }); } catch (error) { alert(error.message); return; }
         openReport(id);
       }));
+      show("report");
       return;
     }
     if (result.status === "active") {
-      page.replaceChildren(el("h1", "This test was not finished"), el("p", "Only finished tests are graded."), button("Take a new test", "", newTest));
+      problem("This test was not finished", "Only finished tests are graded.", button("Take a new test", "", newTest));
+      show("report");
       return;
+    }
+    if (!waiting) {
+      waiting = true;
+      page.replaceChildren(band({ title: "Reviewing your test", text: "This can take a few minutes. Keep this page open, or find the report later under My tests.", say: "Well done. Let me listen to your answers again.", size: "", extra: [stage, bar] }));
+      show("report");
     }
     const p = result.progress;
     if (p?.of) {
       bar.max = p.of;
       bar.value = p.done;
-      stage.textContent = `Listening to answer ${p.done + 1} of ${p.of}`;
+      stage.textContent = `Listening to answer ${Math.min(p.done + 1, p.of)} of ${p.of}`;
     } else if (p?.stage === "grading") {
       bar.removeAttribute("value"); // how long the writing takes is not known
       stage.textContent = "Deciding your bands and writing your feedback";
@@ -702,8 +739,26 @@ function testTable(tests) {
   return wrap;
 }
 
+function testTicket(t) {
+  const ticket = el("a", null, "ticket"), day = new Date(t.created * 1000), bars = el("dl", null, "mini");
+  ticket.href = `#report=${t.id}`;
+  for (const [key, name] of Object.entries(SHORT_NAMES)) {
+    const cell = el("div");
+    cell.style.setProperty("--b", t.bands[key] ?? 0);
+    cell.append(el("dt", name), el("dd", t.bands[key] ?? "–"));
+    bars.append(cell);
+  }
+  ticket.append(box("day", el("b", day.getDate()), el("span", day.toLocaleDateString("en-GB", { month: "short", year: "numeric" }))),
+    box("what", el("h3", t.mode === "full" ? "Full test" : "Short practice"), el("span", t.status === "done" ? "Open report" : STATUS[t.status] || "Not finished", "open")),
+    bars, el("b", t.overall == null ? "–" : t.overall.toFixed(1), "ticket-band"));
+  return ticket;
+}
+
 async function historyPage() {
-  return [el("h1", "My tests"), testTable(await api("/sessions"))];
+  const tests = await api("/sessions"), bands = tests.map((t) => t.overall).filter((b) => b != null), best = Math.max(...bands);
+  return [band({ title: "My tests", text: tests.length ? `${plural(tests.length, "test")} so far. Open one to hear your answers and see what to fix.` : "Your reports will be kept here.",
+    say: bands.length ? `Your best band so far is ${best.toFixed(1)}.` : "Take your first test, and we will look at it together.", extra: tests.length ? [] : [box("actions", linkButton("Take a mock test", "#test"))] }),
+  content(box("tickets", ...tests.map(testTicket)))];
 }
 
 function permissionRow(student) {
@@ -722,10 +777,9 @@ function permissionRow(student) {
 
 async function schoolPage() {
   const students = await api("/school/students");
-  return [el("h1", me.school), el("p", "Students join with this code, on their Account page:"), el("p", me.join_code, "code"),
-    el("p", `Tests left for the school: ${me.school_tests_left}`),
-    ...students.map((s) => section(`${s.name} (${s.email})`, ...permissionRow(s), testTable(s.tests))),
-    ...(students.length ? [] : [el("p", "No students have joined yet.")])];
+  return [band({ title: me.school, text: "Students join with this code, on their Account page.", say: `${plural(students.length, "student")} in your school. ${plural(me.school_tests_left, "test")} left.`, extra: [el("p", me.join_code, "code")] }),
+    content(...students.map((s) => box("panel student", el("h2", s.name), el("p", s.email, "soft"), ...permissionRow(s), testTable(s.tests))),
+      students.length ? null : el("p", "No students have joined yet."))];
 }
 
 function act(label, className, action) {
@@ -736,7 +790,8 @@ function act(label, className, action) {
 }
 
 async function accountPage() {
-  const nodes = [el("h1", me.name), el("p", me.email), el("p", `Tests left: ${me.tests_available}`)];
+  const cards = [box("panel tests-left", el("h2", "Tests left"), el("b", me.tests_available), el("p", "Practice and games are always free."))];
+  const nodes = { push: (node) => { node.className = "panel"; cards.push(node); } };
   if (me.role === "student" && me.school) {
     nodes.push(section("Your school", el("p", `You are a student at ${me.school}. Its teachers can see your graded tests and listen to your recordings.`),
       act("Leave this school", "quiet", () => api("/school", { method: "DELETE" }))));
@@ -748,13 +803,14 @@ async function accountPage() {
     nodes.push(section("Join your school", el("p", "If you join, teachers at the school can see all your graded tests and listen to your recordings."), row));
   }
   const actions = el("div", null, "actions");
+  nodes.push(section("Your account", el("p", "Deleting your account also deletes every report and recording."), actions));
   actions.append(act("Log out", "", async () => { await api("/logout", { method: "POST" }); location.hash = ""; }),
     act("Delete my account", "quiet", async () => {
       if (!confirm("Delete your account, all your reports and all your recordings? This cannot be undone.")) return;
       await api("/me", { method: "DELETE" });
       location.hash = "";
     }));
-  return [...nodes, actions];
+  return [band({ title: me.name, text: me.email, say: me.tests_available ? "You still have tests to take with me." : "No tests left, but we can still practise." }), content(box("cards", ...cards))];
 }
 
 $("language").value = localStorage.getItem("language") || "en";
@@ -773,9 +829,11 @@ async function route() {
     me = await api("/me");
   } catch (error) {
     me = null;
+    await configured;
     $("nav").hidden = true;
     showAuthForm();
     show("auth");
+    buildFrontPage();
     return;
   }
   await configured;
@@ -790,11 +848,9 @@ async function route() {
   if (page) {
     const wanted = location.hash;
     let nodes;
-    try { nodes = await page(); } catch (error) { nodes = [el("h1", "This page could not be opened"), el("p", error.message)]; }
+    try { nodes = await page(); } catch (error) { nodes = [band({ title: "This page could not be opened", text: error.message })]; }
     if (location.hash !== wanted) return;
-    $("page").replaceChildren(...nodes);
-    window.scrollTo(0, 0);
-    show("page");
+    await change(() => { $("page").replaceChildren(...nodes); window.scrollTo(0, 0); show("page"); });
     return;
   }
   $("tests-left").textContent = me.tests_available
@@ -809,15 +865,14 @@ async function route() {
   $("check").hidden = false;
   $("begin").hidden = true;
   $("begin").disabled = blocked;
-  show("start");
+  $("start-band").replaceChildren(band({ title: "Take a mock test", text: "Three parts, 11 to 14 minutes, just like the real interview. Then you get your bands and your mistakes.", say: "I am ready when you are." }));
+  await change(() => { window.scrollTo(0, 0); show("start"); });
 }
 window.addEventListener("hashchange", () => { stopReading(); route(); });
 const configured = api("/config").then((c) => {
   settings = c;
   $("pron-note").hidden = c.pronunciation;
   setUpIdle(c.idle_clip);
-  const picture = examinerPicture();
-  if (picture) $("welcome").append(picture); else $("welcome").classList.add("plain");
 }).catch(() => {});
 route();
 if (!(window.SpeechRecognition || window.webkitSpeechRecognition)) {

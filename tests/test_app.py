@@ -13,7 +13,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import accounts, clips, config, exam, grading, listening, llm, natural, practice, server, speech, storage, voice
+from app import accounts, clips, config, exam, grading, intonation, listening, llm, natural, practice, server, speech, storage, voice
 
 
 def make_wav(*segments, rate=16000):
@@ -672,6 +672,36 @@ def test_every_practice_question_that_is_in_the_script_uses_its_exact_line():
     assert all(q["line"] in script for q in practice.QUESTIONS.values() if q["kind"] != "part2")
 
 
+def test_practice_plays_only_the_question_and_knows_when_each_word_is_said(client, monkeypatch):
+    qid, question = next((i, q) for i, q in practice.QUESTIONS.items() if q["line"].startswith("I see. "))
+    monkeypatch.setattr(practice, "QUESTIONS", {qid: question})
+    config.MEDIA_DIR.mkdir()
+    whole = config.MEDIA_DIR / f"{clips.key(question['line'])}.wav"
+    whole.write_bytes(make_wav((0.5, 8000), (0.5, 0), (2, 8000), rate=24000))
+    before = practice.pick("part1")
+    assert before["clip"] == f"/examiner/{whole.name}" and before["starts"] is None
+
+    def word_times(audio, text):
+        count = len(text.split())
+        question_only = [(0.12 + i * 0.1, 0.2 + i * 0.1) for i in range(count)]
+        return question_only if text == question["text"] else [(0, 0.2), (0.2, 0.5)] + [(1 + i * 0.1, 1.1 + i * 0.1) for i in range(count - 2)]
+    monkeypatch.setattr(listening, "word_times", word_times)
+    other = exam.INTRO
+    (config.MEDIA_DIR / f"{clips.key(other)}.wav").write_bytes(make_wav((0.1, 0), (9, 8000)))
+    lines = {question["text"]: question["line"], other: other}
+    for _ in range(2):  # measured again, the question is cut again
+        assert clips.time_words(lines) == (1, 2)
+    picked = practice.pick("part1")
+    assert picked["clip"] == f"/examiner/{qid}.wav" and len(picked["starts"]) == len(question["text"].split())
+    with wave.open(str(config.MEDIA_DIR / f"{qid}.wav")) as w:
+        assert w.getnframes() / w.getframerate() == pytest.approx(2.12, abs=0.03)  # the reaction is gone, the question is whole
+    (config.MEDIA_DIR / f"{qid}.wav").write_bytes(make_wav((1, 8000)))  # a new recording has not been measured yet
+    assert practice.pick("part1")["starts"] is None
+    assert clips.time_words(lines) == (0, 2)  # a recording of the question itself is kept
+    with wave.open(str(config.MEDIA_DIR / f"{qid}.wav")) as w:
+        assert w.getnframes() == 16000
+
+
 def test_tips_become_phrases(client, monkeypatch):
     async def coach(kind, question, answer, language):
         return llm.Coaching(good="g", mistakes=ASSESSMENT["mistakes"], stronger_answer="s")
@@ -786,18 +816,40 @@ def test_phrases_use_the_natural_voice_and_check_its_words(client, monkeypatch):
 
     def make(text):
         made.append(text)
-        return make_wav((1, 8000), rate=24000)
+        return make_wav((0 if len(made) == 1 else 0.1, 0), (1, 8000), rate=24000)  # the first starts in the middle of a word
 
-    heard = iter(["She go to school", "She goes to school."])
+    heard = iter(["She goes to school.", "She go to school", "She goes to school."])
     monkeypatch.setattr(natural, "available", lambda: True)
     monkeypatch.setattr(natural, "_make", make)
+    monkeypatch.setattr(intonation, "judge", lambda text, samples: 0)
     monkeypatch.setattr(listening, "available", lambda: True)
     monkeypatch.setattr(listening, "transcribe", lambda samples: next(heard))
     monkeypatch.setattr(llm, "make_room", lambda: room[0])
     assert client.get(url).content == b"simple" and not made  # a test needs the memory
     room[0] = True
     assert client.get(url).content[:4] == b"RIFF"
-    assert client.get(url).content[:4] == b"RIFF" and made == ["She goes to school"] * 2  # wrong once, then kept
+    assert client.get(url).content[:4] == b"RIFF" and made == ["She goes to school"] * 3  # abrupt, then wrong, then kept
+
+
+def glide(start, end, seconds=1.2):
+    """A buzz like a voice, level at first, whose pitch moves from `start` to `end` Hz in the last third of a second."""
+    samples, phase = [], 0.0
+    for i in range(int(seconds * 16000)):
+        late = max(0, i / 16000 - (seconds - 0.4)) / 0.4
+        phase += 2 * math.pi * start * (end / start) ** late / 16000
+        samples.append(int(4000 * sum(math.sin(k * phase) / k for k in range(1, 8))))
+    return samples
+
+
+def test_a_sentence_must_end_with_its_natural_tone():
+    assert intonation.rises("Do you live in a city?") and not intonation.rises("Do you like tea or coffee?")
+    assert intonation.rises("Will you walk more or less?")
+    assert not intonation.rises("What do you like?") and not intonation.rises("I do.")
+    falling, rising, flat = (intonation.tune(glide(140, end)) for end in (95, 190, 140))
+    assert falling["move"] < -3 and rising["move"] > 3 and abs(flat["move"]) < 0.5
+    for sentence, right, wrong in (("What do you like?", falling, rising), ("Do you like it?", rising, falling)):
+        assert intonation.distance(sentence, right) < intonation.distance(sentence, flat) < intonation.distance(sentence, wrong)
+    assert intonation.tune([0] * 16000) is None
 
 
 def test_only_the_owner_hears_a_stronger_answer(client, monkeypatch):
@@ -856,3 +908,60 @@ def test_the_memory_is_free_once_a_test_is_over(monkeypatch):
     assert not llm.make_room()
     llm.test_over()
     assert llm.make_room()
+
+
+def test_visitors_can_hear_questions_before_they_sign_up(client, tmp_path):
+    question = client.get("/api/home").json()["question"]
+    assert question["id"] in practice.QUESTIONS and question["kind"] == "part1"
+    client.cookies.clear()
+    questions = client.get("/api/welcome").json()
+    assert len({q["text"] for q in questions}) == 4 and set(questions[0]) == {"id", "text", "clip", "starts"}
+    assert client.get("/api/config").json()["cutout"] is None
+    (tmp_path / "media").mkdir(exist_ok=True)
+    (tmp_path / "media" / "cutout.png").write_bytes(b"x")
+    assert client.get("/api/config").json()["cutout"] == "/examiner/cutout.png"
+
+
+def test_home_has_no_question_without_a_parents_permission(client):
+    sign_up(client, "kid@example.com", f"{date.today().year - 14}-01-01")
+    assert client.get("/api/home").json()["question"] is None
+
+
+def test_games_keep_the_best_score(client):
+    def score(game, points):
+        return client.post("/api/practice/scores", json={"game": game, "score": points}).json()
+
+    assert score("talk", 40) == {"score": 40, "before": None, "record": True}
+    assert score("talk", 25) == {"score": 25, "before": 40, "record": False}
+    assert score("rapid", 10**6)["score"] == practice.GAMES["rapid"]
+    assert client.get("/api/practice/scores").json() == client.get("/api/home").json()["best"]
+    assert client.get("/api/home").json()["best"] == {"talk": 40, "rapid": practice.GAMES["rapid"]}
+    assert client.post("/api/practice/scores", json={"game": "other", "score": 1}).status_code == 422
+    sign_up(client, "ben@example.com")
+    assert client.get("/api/home").json()["best"] == {}
+
+
+def test_rapid_questions_are_different_and_can_be_answered(client):
+    questions = client.get("/api/practice/rapid").json()
+    assert len({q["id"] for q in questions}) == practice.RAPID_QUESTIONS
+    assert all(q["id"] in practice.QUESTIONS for q in questions)
+
+
+def test_repeating_after_the_examiner(client):
+    sentence = client.get("/api/practice/echo").json()
+    assert sentence["clip"] is None
+    said = " ".join(sentence["text"].split()[1:])
+    heard = client.post(f"/api/practice/echo/{sentence['id']}", data={"transcript": said},
+                        files={"audio": ("a.wav", make_wav((1, 8000)), "audio/wav")}).json()["words"]
+    assert " ".join(w["word"] for w in heard) == sentence["text"]
+    assert not heard[0]["heard"] and all(w["heard"] for w in heard[2:])
+    assert client.post("/api/practice/echo/nothing", files={"audio": ("a.wav", make_wav((1, 8000)), "audio/wav")}).status_code == 404
+
+
+def test_older_practice_table_gets_scores(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    storage.init()
+    with storage.connect() as con:
+        con.execute("ALTER TABLE practice DROP COLUMN score")
+    storage.init()
+    assert storage.best_scores(1) == {}

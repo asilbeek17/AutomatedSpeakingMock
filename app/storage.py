@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS answers (
     PRIMARY KEY (session_id, seq)
 );
 CREATE TABLE IF NOT EXISTS practice (
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, kind TEXT NOT NULL, created REAL NOT NULL
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, kind TEXT NOT NULL, created REAL NOT NULL,
+    score INTEGER  -- only for games
 );
 CREATE INDEX IF NOT EXISTS practice_user ON practice(user_id);
 -- Corrected mistakes to say again. session_id is the test they came from, or NULL for quick practice.
@@ -85,6 +86,8 @@ def init_schema() -> None:
         for column, kind in {"birth_date": "TEXT", "goal": "REAL"}.items():
             if column not in present:  # databases made before this column existed
                 con.execute(f"ALTER TABLE users ADD COLUMN {column} {kind}")
+        if "score" not in [r["name"] for r in con.execute("PRAGMA table_info(practice)")]:
+            con.execute("ALTER TABLE practice ADD COLUMN score INTEGER")
 
 
 def init() -> None:
@@ -231,8 +234,14 @@ def set_goal(user_id: int, goal: float | None) -> None:
     _run("UPDATE users SET goal=? WHERE id=?", (goal, user_id))
 
 
-def add_practice(user_id: int, kind: str, now: float) -> None:
-    _run("INSERT INTO practice VALUES (?,?,?)", (user_id, kind, now))
+def add_practice(user_id: int, kind: str, now: float, score: int | None = None) -> None:
+    _run("INSERT INTO practice (user_id, kind, created, score) VALUES (?,?,?,?)", (user_id, kind, now, score))
+
+
+def best_scores(user_id: int) -> dict[str, int]:
+    with connect() as con:
+        return {r["kind"]: r["best"] for r in con.execute(
+            "SELECT kind, MAX(score) AS best FROM practice WHERE user_id=? AND score IS NOT NULL GROUP BY kind", (user_id,))}
 
 
 def active_times(user_id: int) -> list[float]:

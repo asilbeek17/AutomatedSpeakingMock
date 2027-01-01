@@ -3,6 +3,7 @@ computer: see "Natural voice" in README.md. It sounds much better than app/voice
 turns with the local language model: it stops when a test or grading needs that model."""
 
 import array
+import io
 import json
 import logging
 import queue
@@ -14,7 +15,7 @@ import wave
 from collections import OrderedDict
 from pathlib import Path
 
-from . import config, listening, llm, practice
+from . import config, intonation, listening, llm, practice
 
 log = logging.getLogger(__name__)
 
@@ -22,6 +23,10 @@ IDLE_SECONDS = 180  # then the memory is given back
 ANSWER_SECONDS = 60
 PART_LENGTH = 180  # characters. Longer texts are spoken in parts, so that the first can play while the next is made.
 KEEP = 200
+TRIES = 4  # takes of a phrase, until one begins and ends naturally
+LONG = 120  # characters. Longer texts take too long to make many times.
+ABRUPT_FAULT = 10  # worse than any ending
+ABRUPT = 0.08  # of the loudest moment
 CLEAR = 0.9  # the share of the words that speech recognition must hear, because students repeat what they hear
 
 _lock = threading.Lock()  # one phrase at a time
@@ -102,19 +107,29 @@ def _make(text: str) -> bytes:
         return out.read_bytes()
 
 
-def _said(text: str, sound: bytes) -> bool:
-    """Whether the words are right. The model now and then leaves one out or adds one."""
-    if not listening.available():
-        return True
-    import io
-
+def _slower(sound: bytes) -> array.array:
+    """The sound at the rate that speech recognition and the tone check need."""
     import numpy as np
     with wave.open(io.BytesIO(sound)) as w:
         samples = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(float)
         step = w.getframerate() / listening.RATE
-    slower = np.interp(np.arange(0, len(samples), step), np.arange(len(samples)), samples).astype("int16")
-    heard = listening.transcribe(array.array("h", slower.tobytes()))
+    return array.array("h", np.interp(np.arange(0, len(samples), step), np.arange(len(samples)), samples).astype("int16").tobytes())
+
+
+def _said(text: str, sound: bytes) -> bool:
+    """Whether the words are right. The model now and then leaves one out or adds one."""
+    if not listening.available():
+        return True
+    heard = listening.transcribe(_slower(sound))
     return practice.similar(text, heard) >= CLEAR
+
+
+def _begins_whole(sound: bytes) -> bool:
+    """Whether it begins with a moment of quiet. Otherwise the model started in the middle of the first word."""
+    with wave.open(io.BytesIO(sound)) as w:
+        samples = array.array("h", w.readframes(w.getnframes()))
+        start = samples[:w.getframerate() // 50]
+    return bool(start) and max(map(abs, start)) < ABRUPT * max(map(abs, samples))
 
 
 def speak(text: str) -> bytes | None:
@@ -132,13 +147,19 @@ def speak(text: str) -> bytes | None:
         if _timer:
             _timer.cancel()
         try:
-            for _ in range(3):
+            best, fault = None, float("inf")
+            for _ in range(TRIES if len(text) < LONG else 2):
                 sound = _make(text)
-                if _said(text, sound):
-                    _made[text] = sound
-                    while len(_made) > KEEP:
-                        _made.popitem(last=False)
-                    return sound
+                found = intonation.judge(text, _slower(sound)) + (0 if _begins_whole(sound) else ABRUPT_FAULT)
+                if found < fault and _said(text, sound):
+                    best, fault = sound, found
+                    if fault <= intonation.GOOD:
+                        break
+            if best:
+                _made[text] = best
+                while len(_made) > KEEP:
+                    _made.popitem(last=False)
+                return best
             log.warning("The natural voice did not say a phrase correctly")
         except (RuntimeError, OSError, ValueError) as e:
             log.warning("The natural voice failed: %s", e)

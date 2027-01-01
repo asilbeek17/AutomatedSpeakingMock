@@ -4,25 +4,66 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SpeakingMock</title>
-<link rel="icon" href="data:,">
+<link rel="icon" href="logo.svg">
 <link rel="stylesheet" href="style.css">
+<meta name="theme-color" content="#ffffff">
 </head>
 <body>
 <header>
   <a href="#" class="brand">SpeakingMock</a><span id="part-label"></span>
+  <button id="log-in" type="button" class="quiet" hidden>Log in</button>
   <nav id="nav" hidden>
     <a href="#">Home</a><a href="#test">Mock test</a><a href="#practice">Practice</a><a href="#history">My tests</a><a href="#school" id="school-link" hidden>My school</a><a href="#account">Account</a>
   </nav>
 </header>
 
 <main id="auth" class="screen" hidden>
-  <section class="hero" id="welcome">
-    <div class="words">
-      <h1>Practise the speaking test with an AI examiner</h1>
-      <p>Answer spoken questions in three parts, just as in the real interview. Then see your estimated bands, and practise saying your mistakes correctly.</p>
-      <p><strong>Your first 3 tests are free. Practice questions are always free.</strong></p>
+  <section class="stage-band">
+    <div class="stage-words">
+      <h1>Meet your examiner before exam day</h1>
+      <p>A full speaking mock test with an AI examiner. He asks, listens, gives you a band and shows you what to fix.</p>
+      <div class="actions"><button type="button" class="start-free">Start free</button></div>
     </div>
+    <div id="studio"></div>
   </section>
+
+  <section class="band">
+    <h2>What 14 minutes with him sounds like</h2>
+    <p class="key"><span class="him">He asks</span><span class="you">You answer</span></p>
+    <div id="test-wave"></div>
+    <ol class="three">
+      <li><h3>Interview</h3><p>Easy questions about you: your home, your mornings, your work. 4 to 5 minutes.</p></li>
+      <li><h3>Long turn</h3><p>A topic card, one minute to prepare, then up to two minutes alone. 3 to 4 minutes.</p></li>
+      <li><h3>Discussion</h3><p>Bigger ideas and your opinions, and he reacts to what you say. 4 to 5 minutes.</p></li>
+    </ol>
+  </section>
+
+  <section class="band">
+    <div class="sheet-intro"><h2>Then he tells you exactly what to fix</h2><p>You get a band for each of the four criteria, and your own sentences corrected. Later, you say each correction out loud until it stays with you.</p></div>
+    <div class="sheet">
+      <div class="sheet-score"><span>Example report</span><b>6.0</b>
+        <dl><div style="--b:6"><dt>Fluency</dt><dd>6</dd></div><div style="--b:6"><dt>Vocabulary</dt><dd>6</dd></div><div style="--b:5"><dt>Grammar</dt><dd>5</dd></div><div style="--b:7"><dt>Pronunciation</dt><dd>7</dd></div></dl>
+      </div>
+      <div class="sheet-words">
+        <p class="marked">My mother <del>she work</del> <ins>works</ins> a lot, so <del>I cooking</del> <ins>I cook</ins> every weekend. <del>I am agree</del> <ins>I agree</ins> that it is <del>more better</del> <ins>much better</ins> than eating outside.</p>
+        <p>You spoke at a steady pace and gave a clear reason. Work on verb endings first.</p>
+      </div>
+    </div>
+    <ul class="facts-row">
+      <li><b>English, O‘zbekcha, Русский</b>Choose the language of your feedback.</li>
+      <li><b>For schools</b>Teachers see their students’ bands and reports in one place.</li>
+      <li><b>Under 18?</b>A parent agrees first, through a private link.</li>
+    </ul>
+  </section>
+
+  <section class="band tint">
+    <h2>Warm up with a game first</h2>
+    <p class="lead">Two minutes a day, out loud. He always starts, so you never sit in front of an empty page.</p>
+    <div id="front-games"></div>
+  </section>
+
+  <section class="band join" id="join">
+    <div><h2>Your first 3 tests are free</h2><p>Practice questions are free too, as often as you like. You need a laptop, Google Chrome and a microphone.</p></div>
   <form id="auth-form" class="setup">
     <h2 id="auth-title">Create your account</h2>
     <label id="name-row">Name<input id="auth-name" autocomplete="name" maxlength="100"></label>
@@ -33,22 +74,14 @@
     <button id="auth-submit">Create account</button>
     <button id="auth-switch" type="button" class="quiet">I already have an account</button>
   </form>
+  </section>
+  <footer class="band"><p>Bands are estimates from an AI examiner, not official IELTS results. SpeakingMock is not connected with IELTS.</p></footer>
 </main>
 
-
 <main id="start" class="screen" hidden>
-  <section class="intro">
-    <h1>Take a mock test</h1>
-    <p>You will answer spoken questions in three parts, just as in the real interview. Afterwards you get an estimated band for each criterion, spoken feedback on each part, your mistakes with corrections, and a study plan.</p>
-    <ul>
-      <li>Find a quiet room and use headphones if you can.</li>
-      <li>Your answer ends when you stop talking, or when you press “I’ve finished”.</li>
-      <li>Your voice is recorded for grading. Your camera is shown only to you and is never recorded.</li>
-    </ul>
+  <div id="start-band"></div>
+  <div class="content">
     <p id="pron-note" class="note" hidden>Speech analysis is not set up on this server, so this test will not include a pronunciation band or an overall band.</p>
-  </section>
-  <section class="setup">
-    <p id="tests-left"></p>
     <div id="permission" class="note" hidden>
       <h2>A parent needs to agree first</h2>
       <p>You are under 18. Send this private link to your mother, father or guardian, for example on Telegram. When they have agreed, come back and reload this page.</p>
@@ -56,39 +89,54 @@
       <button id="link-make" type="button">Get the link</button>
       <div id="link-row" class="inline" hidden><label>Link for your parent<input id="link" readonly></label><button id="link-copy" type="button">Copy</button></div>
     </div>
-    <div class="preview"><video id="preview" autoplay muted playsinline></video><span id="preview-text">Your camera preview appears here</span></div>
-    <label class="meter-label" for="meter">Microphone level</label>
-    <meter id="meter" min="0" max="1" value="0"></meter>
-    <fieldset>
-      <legend>Test length</legend>
-      <label><input type="radio" name="mode" value="full" checked> Full test, 11 to 14 minutes</label>
-      <label><input type="radio" name="mode" value="short"> Short practice, about 6 minutes, less reliable bands</label>
-    </fieldset>
-    <label>Language of your feedback<select id="language"><option value="en">English</option><option value="uz">O‘zbekcha</option><option value="ru">Русский</option></select></label>
-    <label class="consent"><input type="checkbox" id="consent"> I agree to my voice being recorded and sent to speech and AI services for grading.</label>
-    <button id="check">Turn on camera and microphone</button>
-    <div id="soundcheck" class="soundcheck" hidden>
-      <h2>Check your microphone</h2>
-      <p>Press the button and read this aloud in your normal voice:</p>
-      <blockquote>Today I would like to talk about my family, my best friend and the place where I live. In my free time, I usually listen to music, go for a walk or watch something with my brothers and sisters.</blockquote>
-      <button id="sound-start" type="button">Read it aloud now</button>
-      <p id="sound-result" role="status"></p>
-      <audio id="sound-play" controls hidden></audio>
+    <div class="lobby">
+      <section class="panel setup">
+        <h2>Choose your test</h2>
+        <fieldset class="lengths">
+          <legend class="unseen">Test length</legend>
+          <label><input type="radio" name="mode" value="full" checked><b>Full test</b><span>11 to 14 minutes, like the real exam</span></label>
+          <label><input type="radio" name="mode" value="short"><b>Short practice</b><span>About 6 minutes, less reliable bands</span></label>
+        </fieldset>
+        <label>Language of your feedback<select id="language"><option value="en">English</option><option value="uz">O‘zbekcha</option><option value="ru">Русский</option></select></label>
+        <ul class="rules">
+          <li>Find a quiet room and use headphones if you can.</li>
+          <li>Your answer ends when you stop talking, or when you press “I’ve finished”.</li>
+          <li>Your camera is shown only to you and is never recorded.</li>
+        </ul>
+        <p id="tests-left" class="soft"></p>
+      </section>
+      <section class="panel setup">
+        <h2>Check your camera and microphone</h2>
+        <div class="preview"><video id="preview" autoplay muted playsinline></video><span id="preview-text">Your camera preview appears here</span></div>
+        <label class="meter-label" for="meter">Microphone level</label>
+        <meter id="meter" min="0" max="1" value="0"></meter>
+        <label class="consent"><input type="checkbox" id="consent"> <span>I agree to my voice being recorded and sent to speech and AI services for grading.</span></label>
+        <button id="check">Turn on camera and microphone</button>
+        <div id="soundcheck" class="soundcheck" hidden>
+          <p>Press the button and read this aloud in your normal voice:</p>
+          <blockquote>Today I would like to talk about my family, my best friend and the place where I live. In my free time, I usually listen to music, go for a walk or watch something with my brothers and sisters.</blockquote>
+          <button id="sound-start" type="button">Read it aloud now</button>
+          <p id="sound-result" role="status"></p>
+          <audio id="sound-play" controls hidden></audio>
+        </div>
+        <button id="begin" hidden>Start the test</button>
+        <p id="start-error" class="error" role="alert"></p>
+      </section>
     </div>
-    <button id="begin" hidden>Start the test</button>
-    <p id="start-error" class="error" role="alert"></p>
-  </section>
+  </div>
 </main>
 
 <main id="exam" class="screen" hidden>
   <ol class="parts" id="parts"><li>Interview</li><li>Long turn</li><li>Discussion</li></ol>
-  <div class="tiles">
-    <div class="tile examiner" id="examiner"><video id="clip" playsinline hidden></video><video id="idle" loop muted playsinline hidden></video><img id="portrait" alt="The examiner" hidden><div class="voice"><i></i><i></i><i></i><i></i><i></i></div><span class="name">AI examiner</span></div>
-    <div class="tile" id="you"><video id="self" autoplay muted playsinline></video><span class="name">You</span></div>
-  </div>
-  <div id="card" class="card" hidden>
-    <div><h2 id="card-topic"></h2><p>You should say:</p><ul id="card-points"></ul><p id="card-final"></p></div>
-    <textarea id="notes" aria-label="Your notes" placeholder="Make notes here"></textarea>
+  <div class="room">
+    <div id="card" class="card" hidden>
+      <div><h2 id="card-topic"></h2><p>You should say:</p><ul id="card-points"></ul><p id="card-final"></p></div>
+      <textarea id="notes" aria-label="Your notes" placeholder="Make notes here"></textarea>
+    </div>
+    <div class="tiles">
+      <div class="tile examiner" id="examiner"><video id="clip" playsinline hidden></video><video id="idle" loop muted playsinline hidden></video><img id="portrait" alt="The examiner" hidden><div class="voice"><i></i><i></i><i></i><i></i><i></i></div><span class="name">AI examiner</span></div>
+      <div class="tile" id="you"><video id="self" autoplay muted playsinline></video><span class="name">You</span></div>
+    </div>
   </div>
   <p id="caption" role="status"></p>
   <div class="controls">
@@ -104,6 +152,8 @@
 <main id="page" class="screen" hidden></main>
 <script src="soundcheck.js"></script>
 <script src="practice.js"></script>
+<script src="studio.js"></script>
+<script src="games.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

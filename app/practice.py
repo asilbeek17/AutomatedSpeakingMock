@@ -21,6 +21,27 @@ CONTRACTIONS = {"can't": "can not", "cannot": "can not", "won't": "will not", "i
 ENDINGS = {"n't": " not", "'re": " are", "'ve": " have", "'ll": " will"}
 
 
+# Sentences to repeat after the examiner. Each holds a phrase that is useful in any answer.
+ECHOES = {clips.key(text): text for text in (
+    "To be honest, I have never really thought about it before.",
+    "It depends on the weather, but I usually go for a walk.",
+    "What I like most about it is the quiet.",
+    "I used to live in a village, but now I live in the city.",
+    "If I had more time, I would learn to play the guitar.",
+    "There are two main reasons why I chose this subject.",
+    "As far as I remember, it was my grandfather who taught me.",
+    "I have been learning English for about five years.",
+    "It's not only cheaper, but also much better for your health.",
+    "Some people might disagree, but I think it's worth the money.",
+    "Looking back, I wish I had started a little earlier.",
+    "The more I practise, the more confident I feel.",
+    "I can't say for sure, but it will probably become more popular.",
+    "On the one hand it saves time, on the other hand it costs more.",
+)}
+GAMES = {"rapid": 6 * 60, "talk": 180}  # the highest score that is possible in each
+RAPID_QUESTIONS = 6
+
+
 def _questions() -> dict[str, dict]:
     """Every practice question by its id. `line` is how the examiner's recording says it."""
     found = {}
@@ -41,12 +62,28 @@ def _questions() -> dict[str, dict]:
 QUESTIONS = _questions()
 
 
+def _recording(question: dict) -> dict:
+    """The question alone if it has been cut out, or else the line from the test, which may begin with "I see."."""
+    return {"clip": clips.url(question["text"]) or clips.url(question["line"]), "starts": clips.word_starts(question["text"])}
+
+
 def pick(kind: str, previous: str = "") -> dict:
     """A random question of this kind, but not the one just asked."""
     qid = random.choice([i for i, q in QUESTIONS.items() if q["kind"] == kind and i != previous])
     question = {k: v for k, v in QUESTIONS[qid].items() if k != "line"}
-    return {"id": qid, **question, "clip": clips.url(QUESTIONS[qid]["line"]), "max_seconds": SECONDS[kind],
+    return {"id": qid, **question, **_recording(QUESTIONS[qid]), "max_seconds": SECONDS[kind],
             "prep_seconds": 60 if kind == "part2" else 0}
+
+
+def sample(count: int) -> list[dict]:
+    """Different easy questions, with their recordings."""
+    chosen = random.sample([i for i, q in QUESTIONS.items() if q["kind"] == "part1"], count)
+    return [{"id": i, "text": QUESTIONS[i]["text"], **_recording(QUESTIONS[i])} for i in chosen]
+
+
+def echo(previous: str = "") -> dict:
+    eid = random.choice([i for i in ECHOES if i != previous])
+    return {"id": eid, "text": ECHOES[eid]}
 
 
 def heard(samples, transcript: str) -> str:
@@ -131,5 +168,5 @@ def activity(times: list[float], now: float, offset_minutes: int) -> dict:
     return {"streak": streak, "today": today in days, "week": [{"date": d.isoformat(), "done": d in days} for d in week]}
 
 
-def log(user_id: int, kind: str) -> None:
-    storage.add_practice(user_id, kind, time.time())
+def log(user_id: int, kind: str, score: int | None = None) -> None:
+    storage.add_practice(user_id, kind, time.time(), score)

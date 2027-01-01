@@ -79,6 +79,11 @@ class PracticeTips(BaseModel):
     language: Literal["en", "uz", "ru"] = "en"
 
 
+class Score(BaseModel):
+    game: Literal["rapid", "talk"]
+    score: int = Field(ge=0)
+
+
 class NewSession(BaseModel):
     mode: Literal["full", "short"] = "full"
     language: Literal["en", "uz", "ru"] = "en"
@@ -269,8 +274,14 @@ def parent_withdraw(body: ParentLink, request: Request):
 
 @app.get("/api/config")
 def get_config():
-    return {"pronunciation": config.azure_configured() or listening.available(), "idle_clip": clips.idle_url(),
+    return {"pronunciation": config.azure_configured() or listening.available(), "idle_clip": clips.idle_url(), "cutout": clips.cutout_url(),
             "listens": listening.available()}  # then practice does not need the browser's speech recognition
+
+
+@app.get("/api/welcome")
+def welcome():
+    """A few questions that visitors can hear and answer on the front page. Their answers are not sent here."""
+    return practice.sample(4)
 
 
 @app.get("/api/home")
@@ -279,7 +290,9 @@ def home(user: User, offset: Annotated[int, Query(ge=-840, le=840)] = 0):
     now = time.time()
     found = practice.phrases(user["id"], now)
     return {"tests": [t for t in storage.list_tests(user["id"]) if t["status"] == "done"],
+            "question": None if accounts.needs_permission(user) else practice.pick("part1"),
             "activity": practice.activity(storage.active_times(user["id"]), now, offset),
+            "best": storage.best_scores(user["id"]),
             "phrases": {"due": len(found["due"]), "later": found["later"], "learned": found["learned"]}}
 
 
@@ -371,6 +384,54 @@ def version_voice(version: str, part: int, user: PermittedUser):
     if owner != user["id"] or not 0 <= part < len(pieces):
         raise HTTPException(404, "Not found")
     return _spoken(pieces[part])
+
+
+@app.get("/api/practice/rapid")
+def rapid_questions(_: PermittedUser):
+    return practice.sample(practice.RAPID_QUESTIONS)
+
+
+@app.get("/api/practice/scores")
+def best_scores(user: User):
+    return storage.best_scores(user["id"])
+
+
+@app.post("/api/practice/scores")
+def save_score(body: Score, user: PermittedUser):
+    """The browser times these games, so a score is only ever shown to the student who made it."""
+    before = storage.best_scores(user["id"]).get(body.game)
+    score = min(body.score, practice.GAMES[body.game])
+    practice.log(user["id"], body.game, score)
+    return {"score": score, "before": before, "record": score > (before or 0)}
+
+
+@app.get("/api/practice/echo")
+async def echo_sentence(_: PermittedUser, previous: str = ""):
+    sentence = practice.echo(previous)
+    _in_background(asyncio.to_thread(natural.prepare, [sentence["text"]]))
+    return {**sentence, "clip": clips.url(sentence["text"]) or (f"/api/practice/echo/{sentence['id']}/voice" if _has_voice() else None)}
+
+
+def _echo(eid: str) -> str:
+    if eid not in practice.ECHOES:
+        raise HTTPException(404, "Sentence not found")
+    return practice.ECHOES[eid]
+
+
+@app.get("/api/practice/echo/{eid}/voice")
+def echo_voice(eid: str, _: PermittedUser):
+    return _spoken(_echo(eid))
+
+
+@app.post("/api/practice/echo/{eid}")
+def repeat_sentence(eid: str, user: PermittedUser, audio: Annotated[UploadFile, File()],
+                    transcript: Annotated[str, Form(max_length=1000)] = ""):
+    _limit(f"phrases:{user['id']}", 200)
+    sentence = _echo(eid)
+    samples = _recording(audio)
+    said = practice.heard(samples, transcript)
+    practice.log(user["id"], "echo")
+    return {"said": said, "words": practice.compare("", sentence, said)["words"]}
 
 
 @app.get("/api/practice/phrases")
