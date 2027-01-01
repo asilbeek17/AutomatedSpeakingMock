@@ -62,19 +62,49 @@ clips = WORK / "clips"; clips.mkdir(exist_ok=True)
 for r in rows: shutil.copy(DATA / r["video"], clips)
 (clips / "metadata.json").write_text(json.dumps(rows))
 
+swap = WORK / "encode.py"
+swap.write_text('''"""Run DiffSynth's train.py for clip preparation, keeping only the encoder in use on the GPU.
+The 9 GB text encoder and the video encoder do not fit in 16 GB together, and the toolkit's own offloading cannot move compressed weights."""
+import runpy, sys, torch
+from diffsynth.pipelines.vidu_s3 import ViduS3AvatarPipeline
+
+def move(model, device):
+    for module in model.modules():
+        for name, p in list(module._parameters.items()):
+            if p is not None and p.device.type != torch.device(device).type:
+                module._parameters[name] = torch.nn.Parameter(p.detach().to(device), requires_grad=False)
+        for name, b in list(module._buffers.items()):
+            if b is not None: module._buffers[name] = b.to(device)
+
+def swap(pipe, names):
+    encoders = {n: getattr(pipe, n) for n in ("text_encoder", "vae", "audio_vae", "wav2vec") if getattr(pipe, n) is not None}
+    for n, m in encoders.items():
+        if n not in names: move(m, "cpu")
+    torch.cuda.empty_cache()
+    for n, m in encoders.items():
+        if n in names: move(m, pipe.device)
+    print("on GPU:", names, torch.cuda.memory_allocated() // 2**20, "MiB", flush=True)
+
+if __name__ == "__main__":
+    ViduS3AvatarPipeline.load_models_to_device = swap
+    sys.argv = sys.argv[1:]
+    runpy.run_path(sys.argv[0], run_name="__main__")
+''')
 SMALL = "DiffSynth-Studio/Vidu-S3-EntroPack:models/"
-encode = f"""accelerate launch --num_processes 1 examples/vidu_s3/model_training/train.py --dataset_base_path {clips} --dataset_metadata_path {clips}/metadata.json \
+encode = f"""accelerate launch --num_processes 1 {swap} examples/vidu_s3/model_training/train.py --dataset_base_path {clips} --dataset_metadata_path {clips}/metadata.json \
  --data_file_keys video,input_audio --extra_inputs input_audio --num_frames {FRAMES} --height 512 --width 512 --dataset_repeat 1 \
  --model_id_with_origin_paths "GensPI/Vidu-S3:audio_vae/model.safetensors,{SMALL}text_encoder_8bpp.safetensors,facebook/wav2vec2-base-960h:model.safetensors,Wan-AI/Wan2.2-TI2V-5B:Wan2.2_VAE.pth" \
  --output_path {WORK}/cache --lora_base_model dit --use_gradient_checkpointing --task sft:data_process"""
-need(run("prepare clips", encode) or run("prepare clips, low memory", encode + " --enable_model_cpu_offload"))
+ready = run("prepare clips", encode)
+need(ready or TEST)  # a test still makes the "before" video, to check that step too
 
 repeat, epochs = (3, 1) if TEST else (1, EPOCHS)
 train = f"""accelerate launch --num_processes 1 examples/vidu_s3/model_training/train.py --dataset_base_path {WORK}/cache --dataset_repeat {repeat} \
  --model_id_with_origin_paths "{SMALL}avatar_mini_int8_4bpp_5bpp.safetensors" --learning_rate 1e-4 --num_epochs {epochs} --remove_prefix_in_ckpt pipe.dit. \
  --output_path {OUT}/lora --lora_base_model dit --lora_target_modules x_qkv,x_proj,a_qkv,a_proj,c_qkv,c_proj,linear_fc1,linear_fc2 --lora_rank 32 \
  --use_gradient_checkpointing --find_unused_parameters --enable_csv_log --task sft:train"""
-need(run("train", train) or run("train, low memory", train + " --use_gradient_checkpointing_offload --no-enable_grad_on_past_chunks"))
+done = ready and (run("train", train) or run("train, low memory", train + " --use_gradient_checkpointing_offload --no-enable_grad_on_past_chunks"))
+need(done or TEST)
 
 make = WORK / "make.py"
 make.write_text(f'''
@@ -109,4 +139,5 @@ write_video_audio(images, sound[0], sys.argv[2], fps=24, audio_sample_rate=48000
 trained = sorted((OUT / "lora").glob("*.safetensors"), key=lambda p: p.stat().st_mtime)
 run("video before training", f"python {make} none {OUT}/before.mp4")
 if trained: run("video after training", f"python {make} {trained[-1]} {OUT}/after.mp4")
+need(done)
 print("Files:", [(str(p.relative_to(OUT)), p.stat().st_size // 1000) for p in OUT.rglob("*") if p.is_file()])
