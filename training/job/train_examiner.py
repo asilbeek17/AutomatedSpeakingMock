@@ -33,7 +33,7 @@ run("machine", "nvidia-smi; free -g; df -h /kaggle/tmp /kaggle/working; python -
 need(run("code", f"git clone -q https://github.com/modelscope/DiffSynth-Studio.git && cd DiffSynth-Studio && git checkout -q {CODE}", WORK))
 import torch
 cuda = "cuda13" if (torch.version.cuda or "").startswith("13") else "cuda12"
-need(run("install", f"pip install -q -e '.[audio]' 'entropack[{cuda}]' && python -c 'import torch, entropack, torchcodec; print(torch.__version__, torch.cuda.is_available())'"))
+need(run("install", f"pip uninstall -q -y torchao; pip install -q -e '.[audio]' 'entropack[{cuda}]' && python -c 'import torch, entropack, torchcodec; print(torch.__version__, torch.cuda.is_available())'"))
 
 os.environ.update(DIFFSYNTH_MODEL_BASE_PATH=f"{WORK}/models", HF_HUB_DISABLE_PROGRESS_BARS="1")
 get = WORK / "get.py"
@@ -62,10 +62,16 @@ clips = WORK / "clips"; clips.mkdir(exist_ok=True)
 for r in rows: shutil.copy(DATA / r["video"], clips)
 (clips / "metadata.json").write_text(json.dumps(rows))
 
-swap = WORK / "encode.py"
-swap.write_text('''"""Run DiffSynth's train.py for clip preparation, keeping only the encoder in use on the GPU.
-The 9 GB text encoder and the video encoder do not fit in 16 GB together, and the toolkit's own offloading cannot move compressed weights."""
-import runpy, sys, torch
+t4 = WORK / "t4.py"
+t4.write_text('''"""Run a DiffSynth script on Kaggle's older 16 GB T4 card, with four changes.
+1. Clip preparation keeps only the encoder in use on the GPU: the text and video encoders do not fit together, and the
+   toolkit's own offloading cannot move compressed weights.
+2. The T4 has no fast 8-bit matrix multiplication, so the same products are computed in 16-bit.
+3. Attention and image filters on bfloat16 numbers have no memory-saving version on the T4, so they run in another format.
+4. In training, the history of earlier frames waits in normal memory until its layer needs it."""
+import os, runpy, sys, torch
+import entropack.linear.linear as packed
+import diffsynth.models.vidu_s3_dit as vidu
 from diffsynth.pipelines.vidu_s3 import ViduS3AvatarPipeline
 
 def move(model, device):
@@ -85,13 +91,80 @@ def swap(pipe, names):
         if n in names: move(m, pipe.device)
     print("on GPU:", names, torch.cuda.memory_allocated() // 2**20, "MiB", flush=True)
 
+ROWS = 2048  # the big layers are multiplied in pieces, to save memory
+
+def gemm(self, activation, codes, activation_scale, weight_scale, out_dtype):
+    # Dividing by 128 is exact and keeps the sums inside the 16-bit range.
+    activation = activation.half() / 128
+    product = torch.empty(len(activation), len(codes), device=codes.device)
+    for i in range(0, len(codes), ROWS):
+        product[:, i:i + ROWS] = activation @ (codes[i:i + ROWS].half() / 128).t()
+    return self._epilogue(product.mul_(16384), activation_scale, weight_scale, out_dtype)
+
+def backward(ctx, grad_output):
+    grad = grad_output.reshape(-1, grad_output.shape[-1]).float()
+    codes, scale, total = ctx.layer.codes(grad.device), ctx.layer._scale(grad.device), 0
+    for i in range(0, len(codes), ROWS):
+        weight = codes[i:i + ROWS].float() * scale[i:i + ROWS].unsqueeze(1)
+        total = total + grad[:, i:i + ROWS] @ ctx.layer._restore_weight_basis(weight)
+    return total.to(grad_output.dtype).reshape(ctx.x_shape), None
+
+full_attention = torch.nn.functional.scaled_dot_product_attention
+
+def attention(q, k, v, attn_mask=None, *args, **kwargs):
+    if q.dtype != torch.bfloat16: return full_attention(q, k, v, attn_mask, *args, **kwargs)
+    # Training uses 32-bit, because small gradients vanish in float16.
+    dtype = torch.float32 if torch.is_grad_enabled() else torch.float16
+    if attn_mask is not None and attn_mask.is_floating_point(): attn_mask = attn_mask.to(dtype)
+    return full_attention(q.to(dtype), k.to(dtype), v.to(dtype), attn_mask, *args, **kwargs).to(q.dtype)
+
+def in_32_bit(convolve):
+    def run(x, weight, bias=None, *args, **kwargs):
+        if x.dtype != torch.bfloat16: return convolve(x, weight, bias, *args, **kwargs)
+        return convolve(x.float(), weight.float(), None if bias is None else bias.float(), *args, **kwargs).to(x.dtype)
+    return run
+
+class OwnGradient(torch.autograd.Function):
+    """Copies the gradient. Otherwise it is a slice that keeps the gradient of the whole history in memory, for every layer."""
+    forward = staticmethod(lambda ctx, x: x.view_as(x))
+    backward = staticmethod(lambda ctx, grad: grad.clone())
+
+def own(conditions):
+    return conditions._replace(**{n: vidu.KV(*map(OwnGradient.apply, kv)) for n, kv in conditions._asdict().items() if kv is not None})
+
+def keep_history_off_gpu():
+    pack, block = vidu.pack_kv, vidu.DenseBlock
+    vidu.pack_kv = lambda saved, compressor: pack(saved, compressor) if compressor else [tuple(t.cpu() for t in layer) for layer in saved]
+    forward, prepare = block.forward, block.prepare_conditions
+    near = lambda history, x: [vidu.KV(kv.key.to(x.device), kv.value.to(x.device)) for kv in history]
+    # Moved inside the block, so that checkpointing does not hold every layer's copy on the GPU.
+    block.forward = lambda self, video, step, conditions, history, *a: forward(self, video, step, own(conditions), near(history, video), *a)
+    block.prepare_conditions = lambda self, caption, audio, history, *a: prepare(self, caption, audio, near(history, audio), *a)
+
+def longest_history():
+    # For the fit test: always train on the last part of the clip, which needs the most memory.
+    randint = torch.randint
+    torch.randint = lambda low, *a, **k: torch.tensor([a[0] - 1]) if low == 1 else randint(low, *a, **k)
+
+def use_16_bit():
+    torch.nn.functional.scaled_dot_product_attention = attention
+    for name in ("conv2d", "conv3d"): setattr(torch.nn.functional, name, in_32_bit(getattr(torch.nn.functional, name)))
+    packed.load_quant_kernels = lambda: None
+    packed.CompressedINT8Linear._require_8bit_gemm = lambda self, device: None
+    packed.CompressedINT8Linear._gemm = gemm
+    packed._W8A8LinearFunction.backward = staticmethod(torch.autograd.function.once_differentiable(backward))
+
 if __name__ == "__main__":
-    ViduS3AvatarPipeline.load_models_to_device = swap
+    use_16_bit()
+    if "sft:data_process" in sys.argv: ViduS3AvatarPipeline.load_models_to_device = swap
+    if "sft:train" in sys.argv:
+        keep_history_off_gpu()
+        if os.environ.get("LONGEST"): longest_history()
     sys.argv = sys.argv[1:]
     runpy.run_path(sys.argv[0], run_name="__main__")
 ''')
 SMALL = "DiffSynth-Studio/Vidu-S3-EntroPack:models/"
-encode = f"""accelerate launch --num_processes 1 {swap} examples/vidu_s3/model_training/train.py --dataset_base_path {clips} --dataset_metadata_path {clips}/metadata.json \
+encode = f"""accelerate launch --num_processes 1 {t4} examples/vidu_s3/model_training/train.py --dataset_base_path {clips} --dataset_metadata_path {clips}/metadata.json \
  --data_file_keys video,input_audio --extra_inputs input_audio --num_frames {FRAMES} --height 512 --width 512 --dataset_repeat 1 \
  --model_id_with_origin_paths "GensPI/Vidu-S3:audio_vae/model.safetensors,{SMALL}text_encoder_8bpp.safetensors,facebook/wav2vec2-base-960h:model.safetensors,Wan-AI/Wan2.2-TI2V-5B:Wan2.2_VAE.pth" \
  --output_path {WORK}/cache --lora_base_model dit --use_gradient_checkpointing --task sft:data_process"""
@@ -99,11 +172,13 @@ ready = run("prepare clips", encode)
 need(ready or TEST)  # a test still makes the "before" video, to check that step too
 
 repeat, epochs = (3, 1) if TEST else (1, EPOCHS)
-train = f"""accelerate launch --num_processes 1 examples/vidu_s3/model_training/train.py --dataset_base_path {WORK}/cache --dataset_repeat {repeat} \
+train = f"""accelerate launch --num_processes 1 {t4} examples/vidu_s3/model_training/train.py --dataset_base_path {WORK}/cache --dataset_repeat {repeat} \
  --model_id_with_origin_paths "{SMALL}avatar_mini_int8_4bpp_5bpp.safetensors" --learning_rate 1e-4 --num_epochs {epochs} --remove_prefix_in_ckpt pipe.dit. \
  --output_path {OUT}/lora --lora_base_model dit --lora_target_modules x_qkv,x_proj,a_qkv,a_proj,c_qkv,c_proj,linear_fc1,linear_fc2 --lora_rank 32 \
  --use_gradient_checkpointing --find_unused_parameters --enable_csv_log --task sft:train"""
-done = ready and (run("train", train) or run("train, low memory", train + " --use_gradient_checkpointing_offload --no-enable_grad_on_past_chunks"))
+# The card only has room to learn from the newest half second of each clip at a time; the part before it is still used as history.
+if TEST: os.environ["LONGEST"] = "1"
+done = ready and run("train", train + " --use_gradient_checkpointing_offload --no-enable_grad_on_past_chunks")
 need(done or TEST)
 
 make = WORK / "make.py"
@@ -125,19 +200,23 @@ pipe = ViduS3AvatarPipeline.from_pretrained(torch_dtype=torch.bfloat16, vram_lim
     ModelConfig(model_id="Wan-AI/Wan2.2-TI2V-5B", origin_file_pattern="Wan2.2_VAE.pth", **v)],
     tokenizer_config=ModelConfig(model_id="google/t5gemma-9b-9b-prefixlm-it", origin_file_pattern="./"))
 if sys.argv[1] != "none": pipe.load_lora(pipe.dit, sys.argv[1])
-photo = Image.open("{DATA}/photo.png").convert("RGB").resize((512, 512))
+size, eyes = int(sys.argv[3]), sys.argv[4]
+photo = Image.open("{DATA}/photo.png").convert("RGB").resize((size, size), Image.LANCZOS)
 audio, _ = read_audio("{DATA}/line.wav", resample=True, resample_rate=48000)
 audio = convert_to_stereo(audio).unsqueeze(0)
 seconds = 5
 audio = torch.nn.functional.pad(audio, (0, max(0, seconds * 48000 - audio.shape[-1])))[..., :seconds * 48000]
-prompt = "A man with short black hair sits at a desk in a tan blazer and black turtleneck in front of a blurred turquoise background. Sharp studio video. He looks at the camera and speaks in English with accurate lip movements and natural blinking, small head movements and gentle hand gestures. Static camera."
-images = pipe(prompts=[prompt], time_ranges=[[0.0, float(seconds)]], first_frame=photo, height=512, width=512, audio=audio, duration=seconds, seed=42,
+prompt = "A man with short black hair sits at a desk in a tan blazer and black turtleneck in front of a blurred turquoise background. Sharp studio video. He looks at the camera and speaks in English with accurate lip movements and " + eyes + ", small head movements and gentle hand gestures. Static camera."
+images = pipe(prompts=[prompt], time_ranges=[[0.0, float(seconds)]], first_frame=photo, height=size, width=size, audio=audio, duration=seconds, seed=42,
               kv_compress_config=[{{"method": "entropack", "target_bpp": 4.0}}])
 sound = torch.cat([torch.zeros(1, 2, 2000), audio], dim=-1)[..., :len(images) * 2000]
 write_video_audio(images, sound[0], sys.argv[2], fps=24, audio_sample_rate=48000)
 ''')
 trained = sorted((OUT / "lora").glob("*.safetensors"), key=lambda p: p.stat().st_mtime)
-run("video before training", f"python {make} none {OUT}/before.mp4")
-if trained: run("video after training", f"python {make} {trained[-1]} {OUT}/after.mp4")
+# The untrained model blinked 131 times a minute (his real desk clips: 13), so the last two videos ask for open eyes.
+SAME, OPEN = "natural blinking", "a steady gaze with open eyes, blinking only once"
+videos = [("after", 512, SAME)] if TEST else [("after", 512, SAME), ("after-open-eyes", 512, OPEN), ("after-open-eyes-large", 640, OPEN)]
+for name, size, eyes in videos if trained else []:
+    run("video " + name, f"python {t4} {make} {trained[-1]} {OUT}/{name}.mp4 {size} '{eyes}'")
 need(done)
 print("Files:", [(str(p.relative_to(OUT)), p.stat().st_size // 1000) for p in OUT.rglob("*") if p.is_file()])
