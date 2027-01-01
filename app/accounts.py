@@ -97,7 +97,7 @@ def end_login(token: str) -> None:
 def user_for_login(token: str) -> dict | None:
     with storage.connect() as con:
         row = con.execute(
-            "SELECT u.id, u.email, u.name, u.role, u.tests_left, u.school_id, u.birth_date, s.name AS school, "
+            "SELECT u.id, u.email, u.name, u.role, u.tests_left, u.school_id, u.birth_date, u.goal, s.name AS school, "
             f"{storage.PERMISSION} AS permission, "
             "s.tests_left AS school_tests_left, s.join_code FROM logins l JOIN users u ON u.id = l.user_id "
             "LEFT JOIN schools s ON s.id = u.school_id WHERE l.token_hash=? AND l.expires > ?",

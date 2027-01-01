@@ -12,6 +12,11 @@ MEDIA_DIR = Path(os.getenv("SPEAKINGMOCK_MEDIA_DIR", ROOT / "media" / "examiner"
 # The free voice for questions the examiner makes up during the test. Set EXAMINER_VOICE to nothing to turn it off.
 VOICE_DIR = Path(os.getenv("SPEAKINGMOCK_VOICE_DIR", ROOT / "media" / "kokoro"))
 EXAMINER_VOICE = os.getenv("EXAMINER_VOICE", "bm_george").strip()
+# A copy of the examiner's voice, for the phrases students practise. The sample must be a recording of them that ends in
+# silence, and the text is exactly what they say in it.
+NATURAL_DIR = Path(os.getenv("SPEAKINGMOCK_NATURAL_DIR", ROOT / "media" / "natural-voice"))
+NATURAL_SAMPLE = Path(os.getenv("SPEAKINGMOCK_VOICE_SAMPLE", ROOT / "media" / "examiner-voice" / "reference-quiet-end.wav"))
+NATURAL_SAMPLE_TEXT = NATURAL_SAMPLE.with_name("reference.txt")
 # Set to 1 to always let the examiner make up questions during the test, even when their reactions are recorded.
 LIVE_QUESTIONS = os.getenv("LIVE_QUESTIONS", "").strip() == "1"
 

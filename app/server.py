@@ -6,12 +6,12 @@ from contextlib import asynccontextmanager
 from datetime import date
 from typing import Annotated, Literal
 
-from fastapi import Cookie, Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import Cookie, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import accounts, clips, config, exam, grading, listening, llm, speech, storage, voice
+from . import accounts, clips, config, exam, grading, listening, llm, natural, practice, speech, storage, voice
 
 log = logging.getLogger(__name__)
 _background: set[asyncio.Task] = set()
@@ -36,6 +36,7 @@ async def lifespan(_: FastAPI):
     if voice.available():
         _in_background(_load_voice())
     yield
+    natural.rest()
 
 
 app = FastAPI(title="SpeakingMock", lifespan=lifespan)
@@ -66,6 +67,16 @@ class ParentPermission(ParentLink):
     relationship: Literal["mother", "father", "guardian"]
     language: Literal["uz", "ru", "en"]
     agree: Literal[True]
+
+
+class Goal(BaseModel):
+    goal: float | None = Field(ge=4, le=9, multiple_of=0.5)
+
+
+class PracticeTips(BaseModel):
+    question: str = Field(max_length=20)
+    answer: str = Field(max_length=6000)
+    language: Literal["en", "uz", "ru"] = "en"
 
 
 class NewSession(BaseModel):
@@ -171,7 +182,7 @@ def log_out(response: Response, token: Annotated[str | None, Cookie(alias=COOKIE
 def me(user: User):
     is_teacher = user["role"] == "teacher"
     return {"name": user["name"], "email": user["email"], "role": user["role"], "school": user["school"],
-            "tests_available": accounts.tests_available(user), "needs_permission": accounts.needs_permission(user),
+            "tests_available": accounts.tests_available(user), "needs_permission": accounts.needs_permission(user), "goal": user["goal"],
             "school_tests_left": user["school_tests_left"] if is_teacher else None,
             "join_code": user["join_code"] if is_teacher else None}
 
@@ -182,6 +193,11 @@ def delete_me(user: User, response: Response):
         raise HTTPException(409, "Please wait until grading has finished")
     storage.delete_user(user["id"])
     response.delete_cookie(COOKIE)
+
+
+@app.put("/api/me/goal", status_code=204)
+def set_goal(body: Goal, user: User):
+    storage.set_goal(user["id"], body.goal)
 
 
 @app.put("/api/school", status_code=204)
@@ -253,7 +269,137 @@ def parent_withdraw(body: ParentLink, request: Request):
 
 @app.get("/api/config")
 def get_config():
-    return {"pronunciation": config.azure_configured() or listening.available(), "idle_clip": clips.idle_url()}
+    return {"pronunciation": config.azure_configured() or listening.available(), "idle_clip": clips.idle_url(),
+            "listens": listening.available()}  # then practice does not need the browser's speech recognition
+
+
+@app.get("/api/home")
+def home(user: User, offset: Annotated[int, Query(ge=-840, le=840)] = 0):
+    """`offset` is how many minutes the student's clock is ahead of UTC."""
+    now = time.time()
+    found = practice.phrases(user["id"], now)
+    return {"tests": [t for t in storage.list_tests(user["id"]) if t["status"] == "done"],
+            "activity": practice.activity(storage.active_times(user["id"]), now, offset),
+            "phrases": {"due": len(found["due"]), "later": found["later"], "learned": found["learned"]}}
+
+
+# Practice. Nothing recorded here is stored.
+
+def _recording(audio: UploadFile):
+    data = audio.file.read(config.MAX_AUDIO_BYTES + 1)
+    if len(data) > config.MAX_AUDIO_BYTES:
+        raise HTTPException(413, "Recording is too long")
+    try:
+        return speech.read_wav(data)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+def _question(qid: str) -> dict:
+    if qid not in practice.QUESTIONS:
+        raise HTTPException(404, "Question not found")
+    return practice.QUESTIONS[qid]
+
+
+def _phrase(phrase_id: int, user: dict) -> dict:
+    phrase = storage.get_phrase(phrase_id, user["id"])
+    if phrase is None:
+        raise HTTPException(404, "Phrase not found")
+    return phrase
+
+
+@app.get("/api/practice/question")
+def practice_question(kind: Literal["part1", "part2", "part3"], _: PermittedUser, previous: str = ""):
+    return practice.pick(kind, previous)
+
+
+@app.post("/api/practice/answers")
+def practice_answer(user: PermittedUser, question: Annotated[str, Form()], audio: Annotated[UploadFile, File()],
+                    transcript: Annotated[str, Form(max_length=10_000)] = ""):
+    _limit(f"practice:{user['id']}", 60)
+    kind = _question(question)["kind"]
+    samples = _recording(audio)
+    text = practice.heard(samples, transcript)
+    measured = practice.measure(samples, text)
+    if measured["words"] < 5:
+        raise HTTPException(422, "We could not hear an answer. Please check your microphone and try again.")
+    practice.log(user["id"], kind)
+    return {"text": text, **measured}
+
+
+@app.post("/api/practice/tips")
+async def practice_tips(body: PracticeTips, user: PermittedUser):
+    _limit(f"tips:{user['id']}", 20)
+    question = _question(body.question)
+    try:
+        result = await llm.coach(question["kind"], question["text"], body.answer, body.language)
+    except llm.GradingError as e:
+        raise HTTPException(503, str(e)) from e
+    mistakes = grading.verified_mistakes(result.mistakes, [{"text": body.answer}])
+    storage.add_phrases(user["id"], mistakes, time.time())
+    pieces = natural.parts(result.stronger_answer)
+    version = secrets.token_urlsafe(8)
+    _versions[version] = (user["id"], pieces)
+    while len(_versions) > 500:
+        del _versions[next(iter(_versions))]
+    _in_background(asyncio.to_thread(natural.prepare, [*pieces, *(m["correction"] for m in mistakes)]))
+    return {"good": result.good, "mistakes": mistakes, "stronger_answer": result.stronger_answer,
+            "voice": [f"/api/practice/versions/{version}/{i}" for i in range(len(pieces))] if _has_voice() else []}
+
+
+# Stronger answers that can be heard. Only text written here is spoken, so nobody can make the examiner say something else.
+_versions: dict[str, tuple[int, list[str]]] = {}
+
+
+def _has_voice() -> bool:
+    return natural.available() or voice.available()
+
+
+def _spoken(text: str) -> Response:
+    sound, keep = natural.speak(text), True
+    if sound is None:
+        keep = False  # the natural voice may be free next time
+        if not voice.available():
+            raise HTTPException(404, "No voice on this server")
+        sound = voice.speak(text)
+    return Response(sound, media_type="audio/wav", headers={"Cache-Control": "private, max-age=600" if keep else "no-store"})
+
+
+@app.get("/api/practice/versions/{version}/{part}")
+def version_voice(version: str, part: int, user: PermittedUser):
+    owner, pieces = _versions.get(version, (None, []))
+    if owner != user["id"] or not 0 <= part < len(pieces):
+        raise HTTPException(404, "Not found")
+    return _spoken(pieces[part])
+
+
+@app.get("/api/practice/phrases")
+async def practice_phrases(user: PermittedUser):
+    found = await asyncio.to_thread(practice.phrases, user["id"], time.time())
+    _in_background(asyncio.to_thread(natural.prepare, [p["better"] for p in found["due"][:10]]))
+    return found
+
+
+@app.post("/api/practice/phrases/{phrase_id}")
+def say_phrase(phrase_id: int, user: PermittedUser, audio: Annotated[UploadFile, File()],
+               transcript: Annotated[str, Form(max_length=1000)] = ""):
+    _limit(f"phrases:{user['id']}", 200)
+    phrase = _phrase(phrase_id, user)
+    said = practice.heard(_recording(audio), transcript)
+    result = practice.compare(phrase["quote"], phrase["better"], said)
+    practice.log(user["id"], "phrase")
+    return {**result, "said": said, **practice.review(phrase, result["ok"], time.time())}
+
+
+@app.post("/api/practice/phrases/{phrase_id}/skip", status_code=204)
+def skip_phrase(phrase_id: int, user: PermittedUser):
+    """For a correction that is wrong or not useful. It is kept, so that the test does not add it again."""
+    storage.review_phrase(_phrase(phrase_id, user)["id"], practice.SKIPPED, time.time())
+
+
+@app.get("/api/practice/phrases/{phrase_id}/voice")
+def phrase_voice(phrase_id: int, user: PermittedUser):
+    return _spoken(_phrase(phrase_id, user)["better"])
 
 
 @app.get("/api/sessions")
@@ -326,6 +472,8 @@ async def submit_answer(
         so_far = [a for a in storage.get_answers(sid) if a["kind"] == step["kind"]]
         so_far = so_far[-(upcoming["answers"] - 1):] if upcoming["answers"] > 1 else []
         _in_background(llm.prepare_question(upcoming["part"], upcoming["theme"], so_far))
+    if step["kind"] == "end":
+        llm.test_over()
     if step["kind"] == "end" and grading.start(sid, state) == "no_tests":
         storage.finish_scoring(sid, None, "You have no tests left. Your recording is saved and can be graded later.")
     return {"step": clips.for_browser(step, sid)}
@@ -344,7 +492,20 @@ def get_voice(sid: str, seq: int, part: int, user: PermittedUser):
 @app.get("/api/sessions/{sid}/report")
 def get_report(sid: str, user: User):
     session = _readable(sid, user)
-    return {"mine": session["user_id"] == user["id"], "status": session["status"], "report": session["report"], "error": session["error"]}
+    return {"mine": session["user_id"] == user["id"], "status": session["status"], "report": session["report"], "error": session["error"],
+            "progress": grading.progress.get(sid),
+            "voice": {key: [f"/api/sessions/{sid}/feedback/{key}/{i}" for i in range(len(pieces))]
+                      for key, pieces in natural.feedback_parts(session["report"]).items()}
+            if session["status"] == "done" and natural.available() else {}}
+
+
+@app.get("/api/sessions/{sid}/feedback/{key}/{part}")
+def feedback_voice(sid: str, key: str, part: int, user: User):
+    session = _readable(sid, user)
+    pieces = natural.feedback_parts(session["report"]).get(key, []) if session["status"] == "done" else []
+    if not 0 <= part < len(pieces):
+        raise HTTPException(404, "Not found")
+    return _spoken(pieces[part])
 
 
 @app.post("/api/sessions/{sid}/regrade", status_code=202)

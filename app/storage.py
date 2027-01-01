@@ -42,6 +42,16 @@ CREATE TABLE IF NOT EXISTS answers (
     question TEXT NOT NULL, transcript TEXT NOT NULL,
     PRIMARY KEY (session_id, seq)
 );
+CREATE TABLE IF NOT EXISTS practice (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, kind TEXT NOT NULL, created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS practice_user ON practice(user_id);
+-- Corrected mistakes to say again. session_id is the test they came from, or NULL for quick practice.
+CREATE TABLE IF NOT EXISTS phrases (
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE, quote TEXT NOT NULL, better TEXT NOT NULL, why TEXT NOT NULL,
+    level INTEGER NOT NULL DEFAULT 0, due REAL NOT NULL, UNIQUE (user_id, better)
+);
 """
 
 # For a query on "users u": who gave the permission that is valid now, or NULL. A parent's own answer comes first.
@@ -71,8 +81,10 @@ def init_schema() -> None:
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     with connect() as con:
         con.executescript(SCHEMA)
-        if "birth_date" not in [r["name"] for r in con.execute("PRAGMA table_info(users)")]:
-            con.execute("ALTER TABLE users ADD COLUMN birth_date TEXT")  # databases made before this column existed
+        present = [r["name"] for r in con.execute("PRAGMA table_info(users)")]
+        for column, kind in {"birth_date": "TEXT", "goal": "REAL"}.items():
+            if column not in present:  # databases made before this column existed
+                con.execute(f"ALTER TABLE users ADD COLUMN {column} {kind}")
 
 
 def init() -> None:
@@ -207,10 +219,58 @@ def delete_tests(user_id: int) -> bool:
     """Delete all of a student's tests. Returns False if one is still being graded, and keeps only that one."""
     with connect() as con:
         rows = con.execute("SELECT id, status FROM sessions WHERE user_id=?", (user_id,)).fetchall()
+        con.execute("DELETE FROM practice WHERE user_id=?", (user_id,))
+        con.execute("DELETE FROM phrases WHERE user_id=?", (user_id,))
     for row in rows:
         if row["status"] != "scoring":
             delete_session(row["id"])
     return all(row["status"] != "scoring" for row in rows)
+
+
+def set_goal(user_id: int, goal: float | None) -> None:
+    _run("UPDATE users SET goal=? WHERE id=?", (goal, user_id))
+
+
+def add_practice(user_id: int, kind: str, now: float) -> None:
+    _run("INSERT INTO practice VALUES (?,?,?)", (user_id, kind, now))
+
+
+def active_times(user_id: int) -> list[float]:
+    """When the student practised or finished a test."""
+    with connect() as con:
+        return [r["created"] for r in con.execute(
+            "SELECT created FROM practice WHERE user_id=? UNION ALL "
+            "SELECT created FROM sessions WHERE user_id=? AND status<>'active'", (user_id, user_id))]
+
+
+def add_phrases(user_id: int, mistakes: list[dict], now: float, session_id: str | None = None) -> None:
+    """Each mistake has a quote, a correction and an explanation. A correction the student already has is left alone."""
+    with connect() as con:
+        con.executemany("INSERT OR IGNORE INTO phrases (user_id, session_id, quote, better, why, due) VALUES (?,?,?,?,?,?)",
+                        [(user_id, session_id, m["quote"], m["correction"], m["explanation"], now) for m in mistakes])
+
+
+def collect_phrases(user_id: int, now: float) -> None:
+    """Add the mistakes from graded tests."""
+    with connect() as con:
+        rows = con.execute("SELECT id, report FROM sessions WHERE user_id=? AND status='done' ORDER BY created DESC", (user_id,)).fetchall()
+    for row in rows:
+        add_phrases(user_id, json.loads(row["report"])["mistakes"], now, row["id"])
+
+
+def list_phrases(user_id: int) -> list[dict]:
+    with connect() as con:
+        return [dict(r) for r in con.execute("SELECT * FROM phrases WHERE user_id=? ORDER BY due, id", (user_id,))]
+
+
+def get_phrase(phrase_id: int, user_id: int) -> dict | None:
+    with connect() as con:
+        row = con.execute("SELECT * FROM phrases WHERE id=? AND user_id=?", (phrase_id, user_id)).fetchone()
+    return dict(row) if row else None
+
+
+def review_phrase(phrase_id: int, level: int, due: float) -> None:
+    _run("UPDATE phrases SET level=?, due=? WHERE id=?", (level, due, phrase_id))
 
 
 def delete_user(user_id: int) -> None:

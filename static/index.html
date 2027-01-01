@@ -9,17 +9,19 @@
 </head>
 <body>
 <header>
-  <strong>SpeakingMock</strong><span id="part-label"></span>
+  <a href="#" class="brand">SpeakingMock</a><span id="part-label"></span>
   <nav id="nav" hidden>
-    <a href="#">New test</a><a href="#history">My tests</a><a href="#school" id="school-link" hidden>My school</a><a href="#account">Account</a>
+    <a href="#">Home</a><a href="#test">Mock test</a><a href="#practice">Practice</a><a href="#history">My tests</a><a href="#school" id="school-link" hidden>My school</a><a href="#account">Account</a>
   </nav>
 </header>
 
 <main id="auth" class="screen" hidden>
-  <section class="intro">
-    <h1>Practise the speaking test with an AI examiner</h1>
-    <p>Answer spoken questions in three parts, just as in the real interview. Get an estimated band for each criterion, your mistakes with corrections, and a study plan.</p>
-    <p><strong>Your first 3 tests are free.</strong></p>
+  <section class="hero" id="welcome">
+    <div class="words">
+      <h1>Practise the speaking test with an AI examiner</h1>
+      <p>Answer spoken questions in three parts, just as in the real interview. Then see your estimated bands, and practise saying your mistakes correctly.</p>
+      <p><strong>Your first 3 tests are free. Practice questions are always free.</strong></p>
+    </div>
   </section>
   <form id="auth-form" class="setup">
     <h2 id="auth-title">Create your account</h2>
@@ -36,7 +38,7 @@
 
 <main id="start" class="screen" hidden>
   <section class="intro">
-    <h1>Practise the speaking test with an AI examiner</h1>
+    <h1>Take a mock test</h1>
     <p>You will answer spoken questions in three parts, just as in the real interview. Afterwards you get an estimated band for each criterion, spoken feedback on each part, your mistakes with corrections, and a study plan.</p>
     <ul>
       <li>Find a quiet room and use headphones if you can.</li>
@@ -79,9 +81,10 @@
 </main>
 
 <main id="exam" class="screen" hidden>
+  <ol class="parts" id="parts"><li>Interview</li><li>Long turn</li><li>Discussion</li></ol>
   <div class="tiles">
     <div class="tile examiner" id="examiner"><video id="clip" playsinline hidden></video><video id="idle" loop muted playsinline hidden></video><img id="portrait" alt="The examiner" hidden><div class="voice"><i></i><i></i><i></i><i></i><i></i></div><span class="name">AI examiner</span></div>
-    <div class="tile"><video id="self" autoplay muted playsinline></video><span class="name">You</span></div>
+    <div class="tile" id="you"><video id="self" autoplay muted playsinline></video><span class="name">You</span></div>
   </div>
   <div id="card" class="card" hidden>
     <div><h2 id="card-topic"></h2><p>You should say:</p><ul id="card-points"></ul><p id="card-final"></p></div>
@@ -100,6 +103,7 @@
 <main id="report" class="screen" hidden></main>
 <main id="page" class="screen" hidden></main>
 <script src="soundcheck.js"></script>
+<script src="practice.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

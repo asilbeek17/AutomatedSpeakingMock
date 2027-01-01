@@ -50,13 +50,22 @@ the software to others, so ask a lawyer before you do.
 | `app/speech.py` | Pauses, and transcript and pronunciation from Azure Speech |
 | `app/listening.py` | Free transcript and pronunciation on this computer |
 | `app/grading.py` | Builds the report |
+| `app/practice.py` | Practice questions, phrases to say again, and the streak |
 | `app/accounts.py` | Users, logins, schools and test allowances |
 | `static/parent.html` | Page where a parent gives or withdraws permission |
-| `app/clips.py`, `app/voice.py` | Recorded examiner clips, and the free voice |
+| `app/clips.py`, `app/voice.py`, `app/natural.py` | Recorded examiner clips, the free voice, and the copied voice |
 | `evals/` | Compares our bands with known bands |
-| `static/` | The exam room |
+| `static/` | The exam room, and the home and practice pages (`practice.js`) |
 
 Recordings and reports are stored in `data/`, which is not committed.
+
+## Practice between tests
+
+Practice does not use up a test. A student answers one question and sees their pace, pauses and words, then tips from the
+AI. Mistakes from graded tests and from these tips become phrases to say correctly, which come back after 1, 3, 7 and 21
+days. Practice recordings are measured and not stored, but the corrected phrases are, until the test or account is deleted.
+With the free speech analysis installed, practice audio stays on this computer. Without it, Chrome's speech recognition
+writes down the words, and that sends the audio to Google. The tips come from Claude or the local model, like the grading.
 
 ## Administration
 
@@ -103,6 +112,22 @@ When it is installed, the app also uses it during the test to speak the question
 made on request and not stored. For another British voice, set `EXAMINER_VOICE` in `.env` (for example `bm_fable` or
 `bf_emma`) and make the clips again. Set `EXAMINER_VOICE=` when you use recordings of a real examiner, so the voice does
 not change during the test.
+
+### Natural voice
+
+The phrases students practise, and the feedback in an English report, can be spoken with a copy of the examiner's own voice (Qwen3-TTS, Apache 2.0). It needs an Apple
+silicon Mac and the examiner's permission.
+
+```bash
+python3.11 -m venv media/natural-voice/venv
+media/natural-voice/venv/bin/pip install mlx-audio==0.6.13 soundfile
+media/natural-voice/venv/bin/hf download mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit --local-dir media/natural-voice/model
+```
+
+Put 10 to 15 seconds of the examiner speaking clearly, ending in silence, in `media/examiner-voice/reference-quiet-end.wav`, and
+exactly what they say in `reference.txt` beside it. A phrase takes about a second. The voice and the local model do not fit in
+16 GB together, so they take turns. During a test or grading, and without this voice, phrases use the free voice above.
+Speech recognition checks each phrase before a student hears it, because the model can get a word wrong.
 
 ### Long HeyGen takes
 

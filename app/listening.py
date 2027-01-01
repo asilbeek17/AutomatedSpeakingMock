@@ -192,6 +192,15 @@ def analyse(samples: array.array) -> dict:
     return {"text": text, "words": scored}
 
 
+def transcribe(samples: array.array) -> str:
+    """Only the words of a short recording, which is quicker than analyse()."""
+    import numpy as np
+    with _lock:
+        segments, _ = _whisper().transcribe(np.asarray(samples, dtype=np.float32) / 32768, language="en", beam_size=5,
+                                            condition_on_previous_text=False, initial_prompt="Um, uh, well, I, I think, er...")
+        return "".join(s.text for s in segments).strip()
+
+
 def _by_position(piece, names: list[str]) -> list[dict | None]:
     results = iter(score_words(piece, names))
     current = next(results, None)

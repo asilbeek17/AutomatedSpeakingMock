@@ -10,6 +10,7 @@ let stream, audioContext, sessionId;
 let onSamples = () => {};
 let inProgress = false;
 let me = null;
+let settings = {}; // what this server can do, from /api/config
 
 function show(id) {
   for (const screen of document.querySelectorAll(".screen")) screen.hidden = screen.id !== id;
@@ -41,15 +42,16 @@ async function api(path, options) {
 
 /* Devices */
 
-async function openDevices() {
+async function openDevices(camera = true) {
   // The examiner and the candidate take turns, so there is no echo to remove, and removing it can cut into the speech.
   const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: true };
   try {
+    if (!camera) throw new Error("only the microphone is wanted");
     stream = await navigator.mediaDevices.getUserMedia({ audio, video: { width: 1280, height: 720 } });
   } catch (error) {
     // A missing camera should not stop someone from taking the test; a missing microphone must.
     stream = await navigator.mediaDevices.getUserMedia({ audio });
-    $("preview-text").textContent = "No camera available. You can still take the test.";
+    if (camera) $("preview-text").textContent = "No camera available. You can still take the test.";
   }
   if (stream.getVideoTracks().length) $("preview").srcObject = $("self").srcObject = stream;
   audioContext = new AudioContext({ sampleRate: RATE });
@@ -64,6 +66,7 @@ function closeDevices() {
   if (stream) stream.getTracks().forEach((track) => track.stop());
   if (audioContext) audioContext.close();
   stream = audioContext = null;
+  $("preview").srcObject = $("self").srcObject = null;
 }
 
 function loudness(samples) {
@@ -207,16 +210,27 @@ async function speak(text, clip, parts) {
 let reading = 0; // changes whenever reading must stop
 function stopReading() {
   reading++;
+  stopSound();
   if (!inProgress) speechSynthesis.cancel();
 }
 function feedbackVoice(language) {
   return language === "en" ? voice : speechSynthesis.getVoices().find((v) => v.lang.startsWith(language)) || null;
 }
-async function readAloud(blocks, language) {
+// `recordings` holds the server's recordings for each block, in the examiner's own voice. Without them, the browser reads.
+async function readAloud(blocks, language, recordings = [], started = () => {}) {
   stopReading();
   const mine = reading, reader = feedbackVoice(language);
-  for (const block of blocks) {
+  for (const [i, block] of blocks.entries()) {
+    const urls = recordings[i] || [];
     block.classList.add("now");
+    let heard = urls.length > 0;
+    for (const [j, url] of urls.entries()) {
+      heard = await playThenLoad(url, urls[j + 1] || recordings[i + 1]?.[0], started);
+      if (reading !== mine) { block.classList.remove("now"); return; }
+      if (!heard) break;
+    }
+    if (heard || !reader) { block.classList.remove("now"); continue; }
+    started();
     for (const sentence of sentences(block.textContent)) {
       for (let attempt = 0, ok = false; attempt < 3 && !ok && reading === mine; attempt++) {
         ok = await speakSentence(sentence.trim(), reader, reader.lang);
@@ -274,6 +288,7 @@ function record(step) {
     const silenceLimit = END_SILENCE[step.kind];
     let seconds = 0, spoken = 0, quiet = 0, noise = 0.01, done = false;
     $("status").textContent = "Your turn to speak";
+    $("you").classList.add("listening");
     $("finish").hidden = false;
     $("repeat").hidden = step.kind === "long_turn";
 
@@ -281,6 +296,7 @@ function record(step) {
       if (done) return;
       done = true;
       onSamples = () => {};
+      $("you").classList.remove("listening");
       $("finish").hidden = $("repeat").hidden = true;
       $("timer").textContent = "";
       $("status").textContent = repeat ? "" : "One moment";
@@ -291,6 +307,7 @@ function record(step) {
       chunks.push(samples);
       const length = samples.length / RATE;
       const level = loudness(samples);
+      $("you").style.setProperty("--level", Math.min(1, level * 8).toFixed(2));
       seconds += length;
       // Follow the background noise down quickly and up slowly.
       noise = level < noise ? noise * 0.9 + level * 0.1 : Math.min(0.03, noise * 1.0005);
@@ -353,6 +370,7 @@ async function runExam(step) {
   show("exam");
   while (step.kind !== "end") {
     $("part-label").textContent = PART_NAMES[step.part];
+    [...$("parts").children].forEach((item, i) => { item.className = i + 1 < step.part ? "done" : i + 1 === step.part ? "now" : ""; });
     if (step.kind !== "long_turn") $("card").hidden = true;
     await speak(step.text, step.clip, step.clip_parts);
     if (step.kind === "long_turn") {
@@ -372,7 +390,7 @@ async function runExam(step) {
 }
 
 let justFinished = null; // the test whose feedback should start by itself
-const goHome = () => { location.hash = ""; };
+const newTest = () => { location.hash = "test"; };
 
 /* Report */
 
@@ -392,22 +410,24 @@ function button(label, className, onClick) {
   return node;
 }
 
-function feedbackSection(id, r) {
+function feedbackSection(id, r, spoken) {
   const wrap = el("div", null, "feedback"), left = el("div"), right = el("div"), tile = el("div", null, "tile examiner"), bars = el("div", null, "voice");
   bars.append(...Array.from({ length: 5 }, () => el("i")));
+  const picture = examinerPicture();
+  if (picture) { tile.classList.add("photo"); tile.append(picture); }
   tile.append(bars, el("span", "AI examiner", "name"));
   left.append(tile);
-  const blocks = ["part1", "part2", "part3", "closing"].map((key) => el("p", r.spoken_feedback[key]));
+  const keys = ["part1", "part2", "part3", "closing"], blocks = keys.map((key) => el("p", r.spoken_feedback[key]));
+  const recordings = keys.map((key) => spoken[key] || []);
   ["Part 1", "Part 2", "Part 3", "To finish"].forEach((title, i) => right.append(el("h3", title), blocks[i]));
-  if (feedbackVoice(r.language)) {
-    let playing = false;
+  if (recordings[0].length || feedbackVoice(r.language)) {
+    let active = false;
     const toggle = button("Listen to the feedback", "", async () => {
-      if (playing) { stopReading(); return; }
-      playing = true;
-      toggle.textContent = "Stop";
-      tile.classList.add("speaking");
-      await readAloud(blocks, r.language);
-      playing = false;
+      if (active) { stopReading(); return; }
+      active = true;
+      toggle.textContent = "Getting ready. Press to stop";
+      await readAloud(blocks, r.language, recordings, () => { toggle.textContent = "Stop"; tile.classList.add("speaking"); });
+      active = false;
       toggle.textContent = "Listen to the feedback";
       tile.classList.remove("speaking");
     });
@@ -421,7 +441,7 @@ function feedbackSection(id, r) {
   return section("Your examiner’s feedback", wrap);
 }
 
-function renderReport(id, r, mine) {
+function renderReport(id, r, mine, spoken) {
   const page = $("report");
   const score = el("div", null, "score");
   const overall = el("div", null, "overall");
@@ -443,13 +463,8 @@ function renderReport(id, r, mine) {
     block.append(el("h3", `${c.name}: ${c.band}`), el("p", c.evidence), el("p", `To reach the next band: ${c.next_band_advice}`));
     criteria.append(block);
   }
-  const mistakes = r.mistakes.map((m) => {
-    const block = el("div", null, "mistake"), before = el("p"), after = el("p");
-    before.append("You said: ", el("del", m.quote));
-    after.append("Better: ", el("ins", m.correction));
-    block.append(before, after, el("p", m.explanation));
-    return block;
-  });
+  const mistakes = r.mistakes.map(mistakeBlock);
+  if (mine && mistakes.length) mistakes.push(linkButton("Practise saying these correctly", "#practice=phrases"));
   const f = r.fluency;
   const speech = [
     `You spoke ${f.words} words, about ${f.words_per_minute} words per minute.`,
@@ -471,7 +486,7 @@ function renderReport(id, r, mine) {
   });
   const actions = el("div", null, "actions");
   if (mine) actions.append(
-    button("Take another test", "", goHome),
+    button("Take another test", "", newTest),
     button("Delete this test and its recordings", "quiet", async () => {
       if (!confirm("Delete this report and all its recordings? This cannot be undone.")) return;
       try { await api(`/sessions/${id}`, { method: "DELETE" }); } catch (error) { alert(error.message); return; }
@@ -481,7 +496,7 @@ function renderReport(id, r, mine) {
   page.replaceChildren(el("h1", "Your speaking report"), score);
   if (r.note) page.append(el("p", r.note, "note"));
   page.append(
-    feedbackSection(id, r),
+    feedbackSection(id, r, spoken),
     section("What you did well", list(r.strengths)),
     section("Your four criteria", criteria),
     section("Mistakes to fix", ...(mistakes.length ? mistakes : [el("p", "No clear mistakes were found.")])),
@@ -495,7 +510,9 @@ function renderReport(id, r, mine) {
 async function openReport(id) {
   const page = $("report");
   show("report");
-  page.replaceChildren(el("h1", "Reviewing your test"), el("p", "The examiner is going through your answers, deciding each band and preparing your feedback. This can take a few minutes. You can keep this page open or come back to this address later."));
+  const bar = el("progress"), stage = el("p", "Starting", "working");
+  bar.setAttribute("aria-label", "Listening to your answers");
+  page.replaceChildren(el("h1", "Reviewing your test"), stage, bar, el("p", "This can take a few minutes. You can keep this page open, or find the report later under My tests."));
   while (location.hash === `#report=${id}`) {
     let result;
     try {
@@ -504,7 +521,7 @@ async function openReport(id) {
       page.replaceChildren(el("h1", "Report unavailable"), el("p", error.message), button("Try again", "", () => openReport(id)));
       return;
     }
-    if (result.status === "done") return renderReport(id, result.report, result.mine);
+    if (result.status === "done") return renderReport(id, result.report, result.mine, result.voice);
     if (result.status === "failed") {
       page.replaceChildren(el("h1", "Your test could not be graded"), el("p", result.error), button("Grade again", "", async () => {
         try { await api(`/sessions/${id}/regrade`, { method: "POST" }); } catch (error) { alert(error.message); return; }
@@ -513,10 +530,19 @@ async function openReport(id) {
       return;
     }
     if (result.status === "active") {
-      page.replaceChildren(el("h1", "This test was not finished"), el("p", "Only finished tests are graded."), button("Take a new test", "", goHome));
+      page.replaceChildren(el("h1", "This test was not finished"), el("p", "Only finished tests are graded."), button("Take a new test", "", newTest));
       return;
     }
-    await sleep(3000);
+    const p = result.progress;
+    if (p?.of) {
+      bar.max = p.of;
+      bar.value = p.done;
+      stage.textContent = `Listening to answer ${p.done + 1} of ${p.of}`;
+    } else if (p?.stage === "grading") {
+      bar.removeAttribute("value"); // how long the writing takes is not known
+      stage.textContent = "Deciding your bands and writing your feedback";
+    }
+    await sleep(2000);
   }
 }
 
@@ -731,10 +757,18 @@ async function accountPage() {
   return [...nodes, actions];
 }
 
-const PAGES = { "#history": historyPage, "#school": schoolPage, "#account": accountPage };
+$("language").value = localStorage.getItem("language") || "en";
+$("language").onchange = () => localStorage.setItem("language", $("language").value);
+const feedbackLanguage = () => $("language").value;
+
+const PAGES = { "": homePage, "#practice": practicePage, ...Object.fromEntries(Object.entries(PRACTICE).map(([k, page]) => [`#practice=${k}`, page])),
+  "#history": historyPage, "#school": schoolPage, "#account": accountPage };
 
 async function route() {
   if (inProgress) return;
+  // The microphone and camera are only on while a page that needs them is open.
+  closeDevices();
+  $("soundcheck").hidden = true;
   try {
     me = await api("/me");
   } catch (error) {
@@ -744,7 +778,11 @@ async function route() {
     show("auth");
     return;
   }
+  await configured;
   $("nav").hidden = false;
+  for (const link of $("nav").querySelectorAll("a")) {
+    if (location.hash.split("=")[0] === link.hash) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current");
+  }
   $("school-link").hidden = me.role !== "teacher";
   const report = location.hash.match(/^#report=([\w-]+)$/);
   if (report) return openReport(report[1]);
@@ -755,6 +793,7 @@ async function route() {
     try { nodes = await page(); } catch (error) { nodes = [el("h1", "This page could not be opened"), el("p", error.message)]; }
     if (location.hash !== wanted) return;
     $("page").replaceChildren(...nodes);
+    window.scrollTo(0, 0);
     show("page");
     return;
   }
@@ -767,14 +806,20 @@ async function route() {
   $("link-copy").textContent = "Copy";
   const blocked = me.needs_permission || me.tests_available < 1;
   $("check").disabled = blocked;
-  $("check").hidden = Boolean(stream);
-  $("begin").hidden = !stream;
+  $("check").hidden = false;
+  $("begin").hidden = true;
   $("begin").disabled = blocked;
   show("start");
 }
 window.addEventListener("hashchange", () => { stopReading(); route(); });
+const configured = api("/config").then((c) => {
+  settings = c;
+  $("pron-note").hidden = c.pronunciation;
+  setUpIdle(c.idle_clip);
+  const picture = examinerPicture();
+  if (picture) $("welcome").append(picture); else $("welcome").classList.add("plain");
+}).catch(() => {});
 route();
 if (!(window.SpeechRecognition || window.webkitSpeechRecognition)) {
   $("start-error").textContent = "Please use Google Chrome on a laptop. This browser does not support live speech recognition.";
 }
-api("/config").then((c) => { $("pron-note").hidden = c.pronunciation; setUpIdle(c.idle_clip); }).catch(() => {});

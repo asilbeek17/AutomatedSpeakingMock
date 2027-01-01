@@ -5,7 +5,7 @@ import logging
 import math
 import re
 
-from . import config, listening, llm, speech, storage
+from . import config, listening, llm, natural, speech, storage
 
 log = logging.getLogger(__name__)
 
@@ -18,6 +18,7 @@ CRITERIA = {
 }
 _azure_slots = asyncio.Semaphore(config.AZURE_PARALLEL)
 _running: set[asyncio.Task] = set()
+progress: dict[str, dict] = {}  # what is happening to each test that is being graded now, for the waiting page
 
 
 def overall_band(bands: list[int]) -> float:
@@ -33,13 +34,15 @@ def _normalise(text: str) -> str:
     return " ".join(re.findall(r"[\w']+", text.lower().replace("’", "'")))
 
 
+def quoted(quote: str, text: str) -> bool:
+    return bool(_normalise(quote)) and f" {_normalise(quote)} " in f" {_normalise(text)} "
+
+
 def verified_mistakes(mistakes: list[llm.Mistake], answers: list[dict]) -> list[dict]:
     """Keep only mistakes whose quote really appears in an answer."""
-    spoken = [f" {_normalise(a['text'])} " for a in answers]
     kept = []
     for mistake in mistakes:
-        quote = _normalise(mistake.quote)
-        if quote and any(f" {quote} " in text for text in spoken):
+        if any(quoted(mistake.quote, a["text"]) for a in answers):
             kept.append(mistake.model_dump())
         else:
             log.warning("Dropped a mistake whose quote is not in the transcript")
@@ -55,7 +58,8 @@ async def _listen(sid: str, answers: list[dict]) -> tuple[dict | None, str | Non
     """Use the free speech analysis on this computer."""
     analyses, recordings = [], []
     try:
-        for a in answers:
+        for i, a in enumerate(answers):
+            progress[sid] = {"stage": "listening", "done": i, "of": len(answers)}
             if a["metrics"]["speaking_span"] > 0:
                 samples = speech.read_wav(storage.audio_path(sid, a["seq"]).read_bytes())
                 recordings.append(samples)
@@ -110,6 +114,7 @@ async def build_report(sid: str, mode: str, language: str) -> dict:
         raise llm.GradingError(
             f"There was not enough speech to grade: {fluency['words']} words were recognised, and at least "
             f"{MIN_WORDS} are needed. Please check your microphone and take the test again.")
+    progress[sid] = {"stage": "grading"}
     result = await llm.grade(answers, fluency, pronunciation, mode, language)
     if pronunciation and pronunciation.get("source") == "local":
         result.pronunciation.band = pronunciation["band"]  # measured, so the language model does not decide it
@@ -146,6 +151,14 @@ async def _run(sid: str, mode: str, language: str) -> None:
                                           "try again.")
     else:
         storage.finish_scoring(sid, report)
+        if natural.available():
+            # The student hears this next, so have it ready.
+            spoken = [part for pieces in natural.feedback_parts(report).values() for part in pieces]
+            task = asyncio.create_task(asyncio.to_thread(natural.prepare, spoken))
+            _running.add(task)
+            task.add_done_callback(_running.discard)
+    finally:
+        progress.pop(sid, None)
 
 
 def start(sid: str, state: dict) -> str:
@@ -153,6 +166,7 @@ def start(sid: str, state: dict) -> str:
     outcome = storage.begin_scoring(sid)
     if outcome != "ok":
         return outcome
+    progress[sid] = {"stage": "listening"}
     task = asyncio.create_task(_run(sid, state["mode"], state["language"]))
     _running.add(task)  # asyncio only keeps weak references to tasks
     task.add_done_callback(_running.discard)

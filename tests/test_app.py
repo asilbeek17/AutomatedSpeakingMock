@@ -6,13 +6,14 @@ import random
 import struct
 import time
 import wave
+from collections import OrderedDict
 from datetime import date
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import accounts, clips, config, exam, grading, listening, llm, server, speech, storage, voice
+from app import accounts, clips, config, exam, grading, listening, llm, natural, practice, server, speech, storage, voice
 
 
 def make_wav(*segments, rate=16000):
@@ -49,6 +50,8 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "LOCAL_MODEL", "")
     monkeypatch.setattr(config, "MEDIA_DIR", tmp_path / "media")
     monkeypatch.setattr(voice, "available", lambda: False)
+    monkeypatch.setattr(natural, "available", lambda: False)
+    monkeypatch.setattr(natural, "_made", OrderedDict())
     monkeypatch.setattr(listening, "available", lambda: False)
     monkeypatch.setattr(server, "_attempts", {})
 
@@ -633,3 +636,223 @@ def test_examiner_photo_is_used_until_there_is_a_video(tmp_path, monkeypatch):
     assert clips.idle_url() == "/examiner/idle.jpg"
     (tmp_path / "idle.mp4").write_bytes(b"video")
     assert clips.idle_url() == "/examiner/idle.mp4"
+
+
+# Practice
+
+def practise(client, kind="part1", text=SPEECH):
+    question = client.get(f"/api/practice/question?kind={kind}").json()
+    return question, client.post("/api/practice/answers", data={"question": question["id"], "transcript": text},
+                                 files={"audio": ("a.wav", make_wav((2, 8000)), "audio/wav")})
+
+
+def say(client, phrase, text):
+    return client.post(f"/api/practice/phrases/{phrase['id']}", data={"transcript": text},
+                       files={"audio": ("a.wav", make_wav((1, 8000)), "audio/wav")}).json()
+
+
+def test_practice_is_free_and_keeps_no_recording(client, tmp_path):
+    for kind in ("part1", "part2", "part3"):
+        question, response = practise(client, kind)
+        assert response.status_code == 200 and response.json()["words"] == 16
+        assert ("card" in question) == (kind == "part2")
+    assert remaining(client) == 3 and not list(tmp_path.rglob("*.wav"))
+    home = client.get("/api/home").json()
+    assert home["activity"]["streak"] == 1 and home["activity"]["week"][-1]["done"] and home["tests"] == []
+    assert practise(client, text="")[1].status_code == 422
+
+
+def test_a_new_question_is_not_the_last_one():
+    first = practice.pick("part2")
+    assert all(practice.pick("part2", first["id"])["id"] != first["id"] for _ in range(50))
+
+
+def test_every_practice_question_that_is_in_the_script_uses_its_exact_line():
+    script = set(exam.all_lines())
+    assert all(q["line"] in script for q in practice.QUESTIONS.values() if q["kind"] != "part2")
+
+
+def test_tips_become_phrases(client, monkeypatch):
+    async def coach(kind, question, answer, language):
+        return llm.Coaching(good="g", mistakes=ASSESSMENT["mistakes"], stronger_answer="s")
+
+    monkeypatch.setattr(llm, "coach", coach)
+    question, _ = practise(client)
+    tips = client.post("/api/practice/tips", json={"question": question["id"], "answer": SPEECH}).json()
+    assert [m["quote"] for m in tips["mistakes"]] == ["She go to school"]  # the other quote was never said
+    assert [p["better"] for p in client.get("/api/practice/phrases").json()["due"]] == ["She goes to school"]
+
+
+def test_phrases_come_back_until_they_are_learned(client, monkeypatch):
+    take_exam(client)
+    phrase = client.get("/api/practice/phrases").json()["due"][0]
+    assert not say(client, phrase, "she go to school")["ok"]
+    assert say(client, phrase, "She goes to school.")["days"] == 1
+    assert client.get("/api/practice/phrases").json() == {"due": [], "later": 1, "learned": 0}
+    now = time.time()
+    for days in (3, 7):
+        assert say(client, phrase, "she goes to school")["days"] == days
+    assert practice.phrases(1, now + 8 * 86400)["due"]
+    assert say(client, phrase, "she goes to school")["learned"]
+    assert client.get("/api/practice/phrases").json() == {"due": [], "later": 0, "learned": 1}
+
+
+def test_phrases_are_private_and_go_with_their_test(client):
+    sid = take_exam(client)[0]
+    phrase = client.get("/api/practice/phrases").json()["due"][0]
+    sign_up(client, "ben@example.com")
+    assert client.post(f"/api/practice/phrases/{phrase['id']}/skip").status_code == 404
+    log_in(client, "ana@example.com")
+    assert client.post(f"/api/practice/phrases/{phrase['id']}/skip").status_code == 204
+    assert client.get("/api/practice/phrases").json() == {"due": [], "later": 0, "learned": 0}
+    assert len(storage.list_phrases(1)) == 1
+    client.delete(f"/api/sessions/{sid}")
+    assert storage.list_phrases(1) == []
+
+
+def test_under_18_needs_permission_to_practise_and_withdrawing_deletes_it(client):
+    sign_up(client, "kid@example.com", f"{date.today().year - 14}-01-01")
+    assert client.get("/api/practice/question?kind=part1").status_code == 403
+    token = client.post("/api/parent-link").json()["token"]
+    client.post("/api/parent/approve", json={"token": token, "name": "A Parent", "relationship": "mother", "language": "en", "agree": True})
+    assert practise(client)[1].status_code == 200
+    assert client.post("/api/parent/withdraw", json={"token": token}).status_code == 204
+    assert client.get("/api/home").json()["activity"]["streak"] == 0
+
+
+@pytest.mark.parametrize("quote, better, said, ok", [
+    ("She go to school", "She goes to school", "she goes to school", True),
+    ("She go to school", "She goes to school", "she go to school", False),
+    ("I am agree with this", "I agree with this", "I agree with this.", True),
+    ("I am agree with this", "I agree with this", "I am agree with this.", False),  # only takes a word away
+    ("I have went there", "I have been there", "I've been there", True),
+    ("it is depend on the weather", "it depends on the weather", "um it depends on weather", True),
+    ("I like it", "I like it very much", "", False),
+])
+def test_corrected_words_must_be_said(quote, better, said, ok):
+    assert practice.compare(quote, better, said)["ok"] is ok
+
+
+def test_the_phrase_is_shown_as_written():
+    words = practice.compare("I am have a car", "I don't have a car.", "I have a car")["words"]
+    assert [w["word"] for w in words] == ["I", "don't", "have", "a", "car."]
+    assert [w["heard"] for w in words] == [True, False, True, True, True]
+
+
+def test_streak_follows_the_students_own_days():
+    now = 1_800_000_000  # 08:00 UTC
+    day = 86400
+    assert practice.activity([now - day, now - 2 * day, now - 4 * day], now, 300)["streak"] == 2  # today is not over yet
+    assert practice.activity([now - 2 * day], now, 0)["streak"] == 0
+    late = now - 9 * 3600  # 23:00 yesterday in UTC, 04:00 today in Tashkent
+    assert not practice.activity([late], now, 0)["today"] and practice.activity([late], now, 300)["today"]
+
+
+def test_target_band(client):
+    assert client.put("/api/me/goal", json={"goal": 6.5}).status_code == 204
+    assert client.get("/api/me").json()["goal"] == 6.5
+    assert client.put("/api/me/goal", json={"goal": 6.3}).status_code == 422
+    client.put("/api/me/goal", json={"goal": None})
+    assert client.get("/api/me").json()["goal"] is None
+
+
+def test_coach_with_the_local_model(monkeypatch):
+    monkeypatch.setattr(config, "LOCAL_MODEL", "small")
+
+    async def answer(*args):
+        return json.dumps({"good": "g", "mistakes": [], "stronger_answer": "s"})
+
+    monkeypatch.setattr(llm, "_ask_local", answer)
+    assert asyncio.run(llm.coach("part1", "q", "a", "uz")).stronger_answer == "s"
+
+    async def broken(*args):
+        raise httpx.ConnectError("off")
+
+    monkeypatch.setattr(llm, "_ask_local", broken)
+    with pytest.raises(llm.GradingError):
+        asyncio.run(llm.coach("part1", "q", "a", "en"))
+
+
+def test_phrases_use_the_natural_voice_and_check_its_words(client, monkeypatch):
+    take_exam(client)
+    phrase = client.get("/api/practice/phrases").json()["due"][0]
+    url = f"/api/practice/phrases/{phrase['id']}/voice"
+    assert client.get(url).status_code == 404
+    monkeypatch.setattr(voice, "available", lambda: True)
+    monkeypatch.setattr(voice, "speak", lambda text: b"simple")
+    assert client.get(url).content == b"simple"
+
+    made, room = [], [False]
+
+    def make(text):
+        made.append(text)
+        return make_wav((1, 8000), rate=24000)
+
+    heard = iter(["She go to school", "She goes to school."])
+    monkeypatch.setattr(natural, "available", lambda: True)
+    monkeypatch.setattr(natural, "_make", make)
+    monkeypatch.setattr(listening, "available", lambda: True)
+    monkeypatch.setattr(listening, "transcribe", lambda samples: next(heard))
+    monkeypatch.setattr(llm, "make_room", lambda: room[0])
+    assert client.get(url).content == b"simple" and not made  # a test needs the memory
+    room[0] = True
+    assert client.get(url).content[:4] == b"RIFF"
+    assert client.get(url).content[:4] == b"RIFF" and made == ["She goes to school"] * 2  # wrong once, then kept
+
+
+def test_only_the_owner_hears_a_stronger_answer(client, monkeypatch):
+    async def coach(*args):
+        return llm.Coaching(good="g", mistakes=[], stronger_answer="A better answer.")
+
+    monkeypatch.setattr(llm, "coach", coach)
+    monkeypatch.setattr(voice, "available", lambda: True)
+    monkeypatch.setattr(voice, "speak", lambda text: text.encode())
+    tips = client.post("/api/practice/tips", json={"question": next(iter(practice.QUESTIONS)), "answer": SPEECH}).json()
+    assert client.get(tips["voice"][0]).content == b"A better answer."
+    sign_up(client, "ben@example.com")
+    assert client.get(tips["voice"][0]).status_code == 404
+
+
+def test_the_model_stays_in_memory_during_a_test(monkeypatch):
+    monkeypatch.setattr(config, "LOCAL_MODEL", "small")
+    monkeypatch.setattr(llm, "_needed_until", 0.0)
+    unloaded = []
+    monkeypatch.setattr(httpx, "post", lambda url, **kw: unloaded.append(kw["json"]["keep_alive"]))
+    assert llm.make_room() and unloaded == [0]
+    with llm._using_model(llm.TEST_SECONDS):
+        assert not llm.make_room()
+    assert not llm.make_room() and unloaded == [0]
+
+
+def test_long_texts_are_spoken_in_parts():
+    text = " ".join(["This is one sentence that is quite long."] * 12)
+    assert " ".join(natural.parts(text)) == text and all(len(p) <= natural.PART_LENGTH for p in natural.parts(text))
+
+
+def test_english_feedback_is_spoken_by_the_examiner(client, monkeypatch):
+    spoken = []
+    monkeypatch.setattr(natural, "available", lambda: True)
+    monkeypatch.setattr(natural, "rest", lambda: None)
+    monkeypatch.setattr(natural, "speak", lambda text: spoken.append(text) or text.encode())
+    sid, _, result = take_exam(client)
+    for _ in range(50):
+        if len(spoken) == 4:
+            break
+        time.sleep(0.05)
+    assert spoken == ["one", "two", "three", "bye"]  # made before the student asks
+    urls = result["voice"]
+    assert client.get(urls["part2"][0]).content == b"two"
+    assert client.get(urls["part2"][0][:-1] + "1").status_code == 404
+    assert take_exam(client, language="uz")[2]["voice"] == {}
+    sign_up(client, "ben@example.com")
+    assert client.get(urls["part2"][0]).status_code == 404
+
+
+def test_the_memory_is_free_once_a_test_is_over(monkeypatch):
+    monkeypatch.setattr(config, "LOCAL_MODEL", "small")
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: None)
+    with llm._using_model(llm.TEST_SECONDS):
+        pass
+    assert not llm.make_room()
+    llm.test_over()
+    assert llm.make_room()
